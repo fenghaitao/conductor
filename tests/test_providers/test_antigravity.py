@@ -676,9 +676,8 @@ class TestLifecycleRegressions:
         self, cli_stub: Path, events: list[dict[str, Any]], returncode: int
     ) -> None:
         recorder = _SubprocessRecorder([_FakeProcess(events, returncode=returncode)])
-        with patch("asyncio.create_subprocess_exec", new=recorder):
-            with pytest.raises(ProviderError):
-                await AntigravityProvider().execute(_agent(), {}, "Prompt.")
+        with patch("asyncio.create_subprocess_exec", new=recorder), pytest.raises(ProviderError):
+            await AntigravityProvider().execute(_agent(), {}, "Prompt.")
 
     async def test_stderr_is_drained_while_stdout_is_active(self, cli_stub: Path) -> None:
         proc = _FakeProcess(_std_events(), stderr="x" * 100_000)
@@ -715,11 +714,9 @@ class TestLifecycleRegressions:
         with (
             patch.object(proc.stdin, "drain", new=blocked_drain),
             patch("asyncio.create_subprocess_exec", new=_SubprocessRecorder([proc])),
+            pytest.raises(ProviderError, match="maximum session duration"),
         ):
-            with pytest.raises(ProviderError, match="maximum session duration"):
-                await AntigravityProvider(max_session_seconds=0.05).execute(
-                    _agent(), {}, "x" * 70_000
-                )
+            await AntigravityProvider(max_session_seconds=0.05).execute(_agent(), {}, "x" * 70_000)
         assert proc.terminated
 
     async def test_recovery_interrupt_returns_partial(self, cli_stub: Path) -> None:
@@ -752,18 +749,18 @@ class TestLifecycleRegressions:
         workdir.mkdir()
         recorder = _SubprocessRecorder([_FakeProcess(_std_events())])
         with patch("asyncio.create_subprocess_exec", new=recorder):
-            await AntigravityProvider().execute(
-                _agent(working_dir=str(workdir)), {}, "Prompt."
-            )
+            await AntigravityProvider().execute(_agent(working_dir=str(workdir)), {}, "Prompt.")
         assert recorder.calls[0]["cmd"][0] == str(cli_stub.resolve())
 
     async def test_toolless_checkpoint_resume_fails_closed(self, cli_stub: Path) -> None:
         provider = AntigravityProvider()
         provider.set_resume_session_ids({"analyst": "conv_old"})
         recorder = _SubprocessRecorder([])
-        with patch("asyncio.create_subprocess_exec", new=recorder):
-            with pytest.raises(ProviderError, match="Cannot safely resume"):
-                await provider.execute(_agent(tools=[]), {}, "Continue.")
+        with (
+            patch("asyncio.create_subprocess_exec", new=recorder),
+            pytest.raises(ProviderError, match="Cannot safely resume"),
+        ):
+            await provider.execute(_agent(tools=[]), {}, "Continue.")
         assert not recorder.calls
         assert provider.get_session_ids() == {"analyst": "conv_old"}
 
