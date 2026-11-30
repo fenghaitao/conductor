@@ -15,6 +15,7 @@ from conductor.config.schema import (
 )
 from conductor.engine.workflow import WorkflowEngine
 from conductor.exceptions import CheckpointError, ProviderError
+from conductor.providers.antigravity import AntigravityProvider
 from conductor.providers.base import AgentOutput, AgentProvider
 from conductor.providers.registry import ProviderRegistry
 
@@ -168,6 +169,13 @@ class TestCheckpointSessions:
         assert sessions == {"planner": "copilot-session", "implementer": "new-thread"}
         sessions["planner"] = "changed"
         assert registry.get_session_ids()["planner"] == restored["planner"]
+
+    def test_antigravity_does_not_reexport_other_provider_sessions(self) -> None:
+        registry = ProviderRegistry(create_test_config())
+        registry._providers["antigravity"] = AntigravityProvider()
+        registry.set_resume_session_ids({"worker": "old", "pending": "saved"})
+        registry._providers["copilot"] = SessionProvider({"worker": "new"})
+        assert registry.get_session_ids() == {"worker": "new", "pending": "saved"}
 
     @pytest.mark.parametrize("same_id", [False, True])
     def test_rejects_conflicting_agent_names(self, same_id: bool) -> None:

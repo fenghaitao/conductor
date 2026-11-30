@@ -415,3 +415,50 @@ class TestClaudeAgentSdkFactoryRejections:
         )
         assert isinstance(provider, ClaudeAgentSdkProvider)
         await provider.close()
+
+
+class TestAntigravityFactory:
+    """Tests for antigravity provider creation and parameter guards."""
+
+    @patch("conductor.providers.antigravity.find_agy_cli", return_value=None)
+    @pytest.mark.asyncio
+    async def test_factory_raises_when_cli_missing_on_validate(self, _mock_cli: object) -> None:
+        with pytest.raises(ProviderError, match="Failed to connect to antigravity provider"):
+            await create_provider("antigravity", validate=True)
+
+    @pytest.mark.asyncio
+    async def test_factory_rejects_mcp_servers(self) -> None:
+        with pytest.raises(ProviderError, match="does not support workflow MCP servers"):
+            await create_provider(
+                "antigravity",
+                validate=False,
+                mcp_servers={"local": {"type": "stdio", "command": "python3"}},
+            )
+
+    @pytest.mark.asyncio
+    async def test_factory_rejects_temperature(self) -> None:
+        with pytest.raises(ProviderError, match="does not support `temperature`"):
+            await create_provider("antigravity", validate=False, temperature=0.4)
+
+    @pytest.mark.asyncio
+    async def test_factory_rejects_max_tokens(self) -> None:
+        with pytest.raises(ProviderError, match="does not support `max_tokens`"):
+            await create_provider("antigravity", validate=False, max_tokens=2048)
+
+    @pytest.mark.asyncio
+    async def test_factory_forwards_supported_params(self) -> None:
+        from conductor.providers.antigravity import AntigravityProvider
+
+        provider = await create_provider(
+            "antigravity",
+            validate=False,
+            default_model="gemini-3.8-flash",
+            mcp_servers={},
+            max_session_seconds=300.0,
+            default_reasoning_effort="high",
+        )
+        assert isinstance(provider, AntigravityProvider)
+        assert provider._default_model == "gemini-3.8-flash"
+        assert provider._max_session_seconds == 300.0
+        assert provider._default_reasoning_effort == "high"
+        await provider.close()

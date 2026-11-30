@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from conductor.providers.base import AgentOutput, AgentProvider
 
 if TYPE_CHECKING:
+    from conductor.providers.antigravity import AntigravityProvider
     from conductor.providers.claude import ClaudeProvider
     from conductor.providers.claude_agent_sdk import ClaudeAgentSdkProvider
     from conductor.providers.copilot import CopilotProvider
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AgentOutput",
     "AgentProvider",
+    "AntigravityProvider",
     "ClaudeAgentSdkProvider",
     "ClaudeProvider",
     "CopilotProvider",
@@ -27,6 +29,10 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    if name == "AntigravityProvider":
+        from conductor.providers.antigravity import AntigravityProvider
+
+        return AntigravityProvider
     if name == "ClaudeProvider":
         from conductor.providers.claude import ClaudeProvider
 

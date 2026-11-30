@@ -320,7 +320,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.30.0" },
     { name = "websockets", specifier = ">=12.0" },
 ]
-provides-extras = ["codex", "claude-agent-sdk", "pydantic-deep"]
+provides-extras = ["codex", "claude-agent-sdk", "antigravity", "pydantic-deep"]
 
 [package.metadata.requires-dev]
 dev = [

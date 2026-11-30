@@ -1,0 +1,87 @@
+# Google Antigravity CLI provider — two-step topic analysis workflow
+#
+# Runs agents locally via the authenticated `agy` CLI (`--output-format stream-json`),
+# using your logged-in Antigravity subscription out of the box without requiring
+# a separate `GEMINI_API_KEY` — matching how `claude-agent-sdk` and `codex` use
+# their respective CLI subscriptions.
+#
+# Pre-requisites:
+#   agy                 # Install Antigravity CLI and sign in once with your subscription
+#   agy models          # (Optional) inspect model IDs offered by your subscription
+#
+# Usage (run from the conductor root):
+#   conductor run examples/antigravity-basic.yaml \
+#     --input topic="What is Antigravity"
+#
+# Validation only (no CLI invocation or network calls required):
+#   conductor validate examples/antigravity-basic.yaml
+
+workflow:
+  name: antigravity-basic
+  description: >
+    Explain a technical topic with Gemini via the Antigravity CLI subscription,
+    then grade the explanation with a second agent using structured output and routing.
+  version: "1.0.0"
+  entry_point: explain
+
+  runtime:
+    provider: antigravity
+    default_model: gemini-3.8-flash
+    default_reasoning_effort: medium
+
+  input:
+    topic:
+      type: string
+      required: true
+      description: Topic to explain
+
+agents:
+  - name: explain
+    description: Produces a concise engineering explanation
+    tools: []
+    prompt: |
+      Explain the following clearly and concisely for a software engineer:
+
+      {{ workflow.input.topic }}
+
+      Keep the explanation under 200 words.
+    output:
+      explanation:
+        type: string
+        description: Concise technical explanation
+      key_takeaway:
+        type: string
+        description: One-sentence summary takeaway
+    routes:
+      - to: review
+
+  - name: review
+    description: Reviews the explanation for clarity and completeness
+    tools: []
+    prompt: |
+      Review this explanation for technical accuracy and clarity:
+
+      Explanation:
+      {{ explain.output.explanation }}
+
+      Key takeaway:
+      {{ explain.output.key_takeaway }}
+
+      Score it from 0 to 10 and return a verdict of "ship" or "revise".
+    output:
+      score:
+        type: number
+        description: Quality score from 0 to 10
+      verdict:
+        type: string
+        enum: ["ship", "revise"]
+        description: Whether the explanation is ready
+    routes:
+      - to: $end
+
+output:
+  topic: "{{ workflow.input.topic }}"
+  explanation: "{{ explain.output.explanation }}"
+  key_takeaway: "{{ explain.output.key_takeaway }}"
+  score: "{{ review.output.score }}"
+  verdict: "{{ review.output.verdict }}"

@@ -212,6 +212,10 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
         input_per_mtok=1.25,
         output_per_mtok=5.00,
     ),
+    "gemini-3.8-flash": ModelPricing(
+        input_per_mtok=0.30,
+        output_per_mtok=2.50,
+    ),
 }
 
 
