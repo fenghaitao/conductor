@@ -158,19 +158,19 @@ def find_agy_cli(explicit_path: str | Path | None = None) -> str | None:
         Resolved path to the ``agy`` executable, or ``None`` if not found.
     """
     if explicit_path is not None:
-        candidate = Path(explicit_path).expanduser().resolve()
-        if candidate.is_file():
+        candidate = Path(explicit_path).expanduser().absolute()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
-        logger.warning("Configured agy cli_path=%r does not exist.", str(explicit_path))
+        logger.warning("Configured agy cli_path=%r is missing or not executable.", str(explicit_path))
         return None
 
     env_override = os.environ.get(_CLI_ENV_VAR)
     if env_override is not None and env_override.strip():
-        candidate = Path(env_override.strip()).expanduser().resolve()
-        if candidate.is_file():
+        candidate = Path(env_override.strip()).expanduser().absolute()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
         logger.warning(
-            "%s=%r does not point to an existing executable.",
+            "%s=%r does not point to an executable file.",
             _CLI_ENV_VAR,
             env_override,
         )
@@ -178,7 +178,7 @@ def find_agy_cli(explicit_path: str | Path | None = None) -> str | None:
 
     which_hit = shutil.which("agy")
     if which_hit:
-        return str(Path(which_hit).resolve())
+        return str(Path(which_hit).absolute())
 
     home = Path.home()
     for fallback in (
@@ -188,8 +188,8 @@ def find_agy_cli(explicit_path: str | Path | None = None) -> str | None:
         Path("/opt/homebrew/bin/agy"),
         Path("/usr/bin/agy"),
     ):
-        if fallback.is_file():
-            return str(fallback.resolve())
+        if fallback.is_file() and os.access(fallback, os.X_OK):
+            return str(fallback.absolute())
 
     return None
 
@@ -316,7 +316,7 @@ class AntigravityProvider(AgentProvider):
         max_session_seconds=True,
         # ``conversation_id`` is captured from the initial ``init`` event and
         # reattached via ``agy --conversation <id>`` on ``conductor resume``
-        # for tool-enabled agents only; toolless resume fails closed.
+        # for tool-enabled agents only; toolless steps restart without a session ID.
         checkpoint_resume=True,
         # Token counts (input, output, cache_read, total) come from ``result.usage``.
         usage_tracking=True,
@@ -370,7 +370,7 @@ class AntigravityProvider(AgentProvider):
 
     def get_session_ids(self) -> dict[str, str]:
         """Return checkpointable ``agy`` conversation IDs keyed by agent name."""
-        return {**self._resume_session_ids, **self._session_ids}
+        return self._session_ids.copy()
 
     def set_resume_session_ids(self, ids: dict[str, str]) -> None:
         """Store checkpoint conversation IDs to resume via ``--conversation``."""
@@ -770,16 +770,22 @@ class AntigravityProvider(AgentProvider):
                         ).encode("utf-8")
                         + b"\n"
                     )
-                    proc.stdin.write(ndjson_msg)
-                    _, interrupted = await self._await_with_guards(
-                        proc.stdin.drain(),
-                        agent_name=agent.name,
-                        max_session_seconds=max_session_seconds,
-                        deadline=deadline,
-                        turn_count=starting_turn_count,
-                        interrupt_signal=interrupt_signal,
-                    )
-                    proc.stdin.close()
+                    try:
+                        proc.stdin.write(ndjson_msg)
+                        _, interrupted = await self._await_with_guards(
+                            proc.stdin.drain(),
+                            agent_name=agent.name,
+                            max_session_seconds=max_session_seconds,
+                            deadline=deadline,
+                            turn_count=starting_turn_count,
+                            interrupt_signal=interrupt_signal,
+                        )
+                    except (BrokenPipeError, ConnectionResetError):
+                        # The CLI may have exited before reading the prompt.
+                        # Collect its terminal events and stderr below.
+                        pass
+                    finally:
+                        proc.stdin.close()
                     if interrupted:
                         await self._terminate_process(proc)
 
@@ -788,7 +794,8 @@ class AntigravityProvider(AgentProvider):
                 all_text_parts: list[str] = []
                 step_text_parts: list[str] = []
                 non_json_lines: list[str] = []
-                started_tool_steps: set[int] = set()
+                started_tool_steps: dict[int | str, int] = {}
+                response_delta_steps: set[int] = set()
                 running_usage = _UsageSnapshot()
                 result_usage: _UsageSnapshot | None = None
                 structured_output: Any = None
@@ -840,7 +847,8 @@ class AntigravityProvider(AgentProvider):
                     top_conv_id = payload.get("conversation_id")
                     if isinstance(top_conv_id, str) and top_conv_id:
                         session_id = top_conv_id
-                        self._session_ids[agent.name] = session_id
+                        if not disable_tools:
+                            self._session_ids[agent.name] = session_id
 
                     if event_kind == "init":
                         init_obj = payload.get("init")
@@ -856,7 +864,8 @@ class AntigravityProvider(AgentProvider):
                         step_conv_id = step.get("conversation_id")
                         if isinstance(step_conv_id, str) and step_conv_id:
                             session_id = step_conv_id
-                            self._session_ids[agent.name] = session_id
+                            if not disable_tools:
+                                self._session_ids[agent.name] = session_id
 
                         step_type = step.get("step_type")
                         state = step.get("state")
@@ -884,7 +893,11 @@ class AntigravityProvider(AgentProvider):
                             )
 
                         if step_type == "agent_response":
-                            delta = step.get("text_delta") or step.get("text") or ""
+                            delta = step.get("text_delta")
+                            if isinstance(delta, str) and delta:
+                                response_delta_steps.add(step_idx)
+                            elif step_idx not in response_delta_steps:
+                                delta = step.get("text") or ""
                             if isinstance(delta, str) and delta:
                                 if not in_model_turn:
                                     turn_count += 1
@@ -919,6 +932,7 @@ class AntigravityProvider(AgentProvider):
                             )
                             params = info_map.get("parameters")
 
+                            tool_key = step_idx if step_idx >= 0 else tool_name
                             if state == "ACTIVE":
                                 if not in_model_turn:
                                     turn_count += 1
@@ -928,7 +942,9 @@ class AntigravityProvider(AgentProvider):
                                         "agent_turn_start",
                                         {"turn": turn_count, "session_id": session_id},
                                     )
-                                started_tool_steps.add(step_idx)
+                                if step_idx >= 0 and tool_key in started_tool_steps:
+                                    continue
+                                started_tool_steps[tool_key] = started_tool_steps.get(tool_key, 0) + 1
                                 self._safe_emit(
                                     event_callback,
                                     "agent_tool_start",
@@ -938,7 +954,7 @@ class AntigravityProvider(AgentProvider):
                                     },
                                 )
                             elif state in ("DONE", "ERROR"):
-                                if step_idx not in started_tool_steps:
+                                if tool_key not in started_tool_steps:
                                     if not in_model_turn:
                                         turn_count += 1
                                         in_model_turn = True
@@ -956,7 +972,11 @@ class AntigravityProvider(AgentProvider):
                                         },
                                     )
                                 else:
-                                    started_tool_steps.discard(step_idx)
+                                    remaining = started_tool_steps[tool_key] - 1
+                                    if remaining:
+                                        started_tool_steps[tool_key] = remaining
+                                    else:
+                                        del started_tool_steps[tool_key]
 
                                 raw_result = (
                                     step.get("error_message")
@@ -971,13 +991,15 @@ class AntigravityProvider(AgentProvider):
                                         "result": extract_tool_result_text(raw_result),
                                     },
                                 )
-                                in_model_turn = False
-                                step_text_parts = []
-                                self._safe_emit(
-                                    event_callback,
-                                    "agent_turn_start",
-                                    {"turn": "awaiting_model", "session_id": session_id},
-                                )
+                                if not started_tool_steps:
+                                    in_model_turn = False
+                                    step_text_parts = []
+                                    response_delta_steps.clear()
+                                    self._safe_emit(
+                                        event_callback,
+                                        "agent_turn_start",
+                                        {"turn": "awaiting_model", "session_id": session_id},
+                                    )
 
                     elif event_kind == "result":
                         res = payload.get("result")
@@ -988,7 +1010,8 @@ class AntigravityProvider(AgentProvider):
                         res_conv_id = res.get("conversation_id")
                         if isinstance(res_conv_id, str) and res_conv_id:
                             session_id = res_conv_id
-                            self._session_ids[agent.name] = session_id
+                            if not disable_tools:
+                                self._session_ids[agent.name] = session_id
 
                         if res.get("structured_output") is not None:
                             structured_output = res.get("structured_output")
@@ -1054,7 +1077,7 @@ class AntigravityProvider(AgentProvider):
                         combined_parts = [
                             ln
                             for ln in (*stderr_text.splitlines(), *non_json_lines)
-                            if ln.strip() and not ln.startswith("yp_bind_client_create_v3:")
+                            if ln.strip()
                         ]
                         combined = "\n".join(combined_parts).strip() or stderr_text
                         detail = (
@@ -1088,12 +1111,12 @@ class AntigravityProvider(AgentProvider):
             if temp_ctx is not None:
                 temp_ctx.cleanup()
 
-        if step_text_parts:
-            final_text = "".join(step_text_parts)
-        elif result_response is not None:
+        if not interrupted and result_response:
             final_text = result_response
+        elif step_text_parts:
+            final_text = "".join(step_text_parts)
         else:
-            final_text = "".join(all_text_parts)
+            final_text = "".join(all_text_parts) or result_response or ""
 
         effective_usage = result_usage if result_usage is not None else running_usage
         return _TurnOutcome(
@@ -1172,9 +1195,12 @@ class AntigravityProvider(AgentProvider):
                 is_schema_failure=is_schema_failure,
                 error=str(last_error),
             )
+            recovery_input = current_raw
+            if not recovery_input.strip() and current_structured is not None:
+                recovery_input = json.dumps(current_structured, ensure_ascii=False)
             recovery_prompt = build_parse_recovery_prompt(
                 str(last_error),
-                current_raw,
+                recovery_input,
                 prompt_schema or {},
                 is_schema_failure=is_schema_failure,
             )
@@ -1253,20 +1279,18 @@ class AntigravityProvider(AgentProvider):
 
         cli_path = self._require_cli_path()
         model_name = agent.model or self._default_model
-        resume_session_id = self._resume_session_ids.get(agent.name)
-        if disable_tools and resume_session_id is not None:
-            raise ProviderError(
-                f"Cannot safely resume Antigravity agent '{agent.name}' with tools disabled.",
-                suggestion="Start a fresh workflow to preserve the tools: [] restriction.",
-            )
-        self._resume_session_ids.pop(agent.name, None)
+        resume_session_id = self._resume_session_ids.pop(agent.name, None)
+        if disable_tools:
+            # Never resume an unverified custom-agent conversation, including
+            # IDs restored from checkpoints written by older provider versions.
+            resume_session_id = None
+            self._session_ids.pop(agent.name, None)
 
         full_prompt = rendered_prompt
         # When ``disable_tools`` creates a fresh ``conductor-notools`` agent,
         # ``agent.system_prompt`` is placed in that agent's Markdown body. In
-        # all other cases (tool-enabled runs or resumed conversations), prepend
-        # system instructions so they are never silently dropped.
-        if agent.system_prompt and (not disable_tools or resume_session_id is not None):
+        # tool-enabled runs, prepend system instructions.
+        if agent.system_prompt and not disable_tools:
             full_prompt = (
                 f"<system_instructions>\n{agent.system_prompt}\n</system_instructions>\n\n"
                 f"{full_prompt}"
@@ -1339,5 +1363,5 @@ class AntigravityProvider(AgentProvider):
             cache_read_tokens=usage.cache_read_tokens,
             model=outcome.resolved_model or model_name,
             partial=partial,
-            session_id=session_id,
+            session_id=None if disable_tools else session_id,
         )
