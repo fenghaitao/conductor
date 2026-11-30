@@ -99,7 +99,7 @@ adopting one does not inflate the install surface for others.
 |---|---|---|---|
 | `claude-agent-sdk` | `claude-agent-sdk>=0.1.64` | `@lesandiz (best-effort)` | no `mcp_tools`, no `workflow_tools_passthrough`, no `reasoning_effort`, `prompt_injection` structured output |
 | `codex` | `openai-codex>=0.163.0,<0.164` | `unassigned (experimental)` | no `mcp_tools`, no `workflow_tools_passthrough`, `prompt_injection` structured output |
-| `antigravity` | `google-antigravity>=0.1.24` | `unassigned (experimental)` | no `workflow_tools_passthrough`, `prompt_injection` structured output |
+| `antigravity` | `agy-cli` | `unassigned (experimental)` | no `mcp_tools`, no `workflow_tools_passthrough`, no `agent_reasoning_events`, `prompt_injection` structured output |
 
 ## See also
 

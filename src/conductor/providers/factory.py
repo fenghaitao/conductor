@@ -11,7 +11,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Literal
 
 from conductor.exceptions import ProviderError
-from conductor.providers.antigravity import ANTIGRAVITY_SDK_AVAILABLE, AntigravityProvider
+from conductor.providers.antigravity import AntigravityProvider
 from conductor.providers.base import AgentProvider
 from conductor.providers.claude import ANTHROPIC_SDK_AVAILABLE, ClaudeProvider
 from conductor.providers.claude_agent_sdk import (
@@ -75,7 +75,7 @@ async def create_provider(
             (``low`` / ``medium`` / ``high`` / ``xhigh``) applied when an agent
             does not specify its own ``reasoning.effort``.
         skill_directories: Directories to load skills from for agent sessions
-            (Copilot and Antigravity providers; ignored for other providers).
+            (Copilot provider; ignored for other providers).
             Paths must be absolute—resolve relative paths before calling this
             function.
         provider_settings: Structured ``runtime.provider`` settings. Only
@@ -228,14 +228,17 @@ async def create_provider(
                 checkpoint_state=checkpoint_state,
             )
         case "antigravity":
-            if not ANTIGRAVITY_SDK_AVAILABLE:
+            # Antigravity delegates execution to the local `agy` CLI, which
+            # manages MCP servers via `agy mcp` and owns sampling controls.
+            if mcp_servers:
                 raise ProviderError(
-                    "antigravity provider requires the google-antigravity package",
-                    suggestion="Install with: uv add 'google-antigravity>=0.1.24'",
+                    "antigravity does not support workflow MCP servers "
+                    f"(received {sorted(mcp_servers)!r}).",
+                    suggestion=(
+                        "Configure MCP servers via `agy mcp` (~/.gemini/config/mcp_config.json), "
+                        "remove `runtime.mcp_servers`, or use the `copilot` or `claude` provider."
+                    ),
                 )
-            # Antigravity's LocalAgentConfig delegates sampling to the runtime
-            # harness; refuse unsupported sampling controls loudly rather than
-            # silently dropping them.
             if temperature is not None:
                 raise ProviderError(
                     f"antigravity does not support `temperature` (received {temperature!r}).",
@@ -248,10 +251,8 @@ async def create_provider(
                 )
             provider = AntigravityProvider(
                 model=default_model,
-                mcp_servers=mcp_servers,
                 max_session_seconds=max_session_seconds,
                 default_reasoning_effort=default_reasoning_effort,
-                skill_directories=skill_directories,
             )
         case _:
             raise ProviderError(
@@ -263,12 +264,18 @@ async def create_provider(
     if validate:
         try:
             if not await provider.validate_connection():
-                suggestion = (
-                    "Run 'claude login' to refresh your subscription token, "
-                    "or check your network connection"
-                    if provider_type == "claude-subscription"
-                    else "Check your credentials and network connection"
-                )
+                if provider_type == "claude-subscription":
+                    suggestion = (
+                        "Run 'claude login' to refresh your subscription token, "
+                        "or check your network connection"
+                    )
+                elif provider_type == "antigravity":
+                    suggestion = (
+                        "Ensure the Antigravity CLI ('agy') is installed (or set "
+                        "ANTIGRAVITY_CLI_PATH) and run 'agy' once to sign in"
+                    )
+                else:
+                    suggestion = "Check your credentials and network connection"
                 raise ProviderError(
                     f"Failed to connect to {provider_type} provider",
                     suggestion=suggestion,

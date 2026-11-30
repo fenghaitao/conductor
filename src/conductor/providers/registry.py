@@ -60,7 +60,7 @@ class ProviderRegistry:
             config: The workflow configuration.
             mcp_servers: MCP server configurations to pass to providers.
             skill_directories: Resolved skill directories to pass to providers
-                that support them (Copilot, Antigravity). Paths must be absolute.
+                that support them (Copilot). Paths must be absolute.
         """
         self._config = config
         self._mcp_servers = mcp_servers

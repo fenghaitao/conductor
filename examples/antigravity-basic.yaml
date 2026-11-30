@@ -1,31 +1,33 @@
-# Google Antigravity provider — two-step codebase/topic analysis workflow
+# Google Antigravity CLI provider — two-step topic analysis workflow
 #
-# Runs agents locally via the `google-antigravity` Python SDK and Gemini models,
-# delegating file inspection, tool execution, and trajectory persistence to the
-# Antigravity runtime harness.
+# Runs agents locally via the authenticated `agy` CLI (`--output-format stream-json`),
+# using your logged-in Antigravity subscription out of the box without requiring
+# a separate `GEMINI_API_KEY` — matching how `claude-agent-sdk` and `codex` use
+# their respective CLI subscriptions.
 #
 # Pre-requisites:
-#   uv pip install 'conductor-cli[antigravity]'   # or: pip install google-antigravity
+#   agy                 # Install Antigravity CLI and sign in once with your subscription
+#   agy models          # (Optional) inspect model IDs offered by your subscription
 #
 # Usage (run from the conductor root):
 #   conductor run examples/antigravity-basic.yaml \
-#     --input topic="structured output parse recovery in Conductor"
+#     --input topic="What is Antigravity"
 #
-# Validation only (no SDK installation or API calls required):
+# Validation only (no CLI invocation or network calls required):
 #   conductor validate examples/antigravity-basic.yaml
 
 workflow:
   name: antigravity-basic
   description: >
-    Explain a technical topic with Gemini via the Antigravity SDK, then grade
-    the explanation with a second agent using structured output and routing.
+    Explain a technical topic with Gemini via the Antigravity CLI subscription,
+    then grade the explanation with a second agent using structured output and routing.
   version: "1.0.0"
   entry_point: explain
 
   runtime:
     provider: antigravity
     default_model: gemini-3.8-flash
-    default_reasoning_effort: high
+    default_reasoning_effort: medium
 
   input:
     topic:

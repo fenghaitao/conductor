@@ -1,30 +1,28 @@
-"""Google Antigravity SDK provider — runs agents via the ``google-antigravity`` package.
+"""Google Antigravity CLI provider — runs agents via the local ``agy`` CLI.
 
-Delegates the local agentic loop (file operations, shell execution, search, MCP
-tool orchestration, and trajectory persistence) to Google's Antigravity runtime
-harness (``localharness``) bundled with ``google-antigravity``, following the
-same experimental-provider architecture as :mod:`conductor.providers.codex` and
-:mod:`conductor.providers.claude_agent_sdk`.
+Delegates the agentic loop (file operations, shell execution, search, skills,
+and conversation persistence) to the authenticated ``agy`` CLI using its
+headless ``--output-format stream-json`` protocol. This uses the operator's
+logged-in ``agy`` subscription out of the box—without requiring a separate
+``GEMINI_API_KEY``—matching the subscription-first design of
+:mod:`conductor.providers.claude_agent_sdk` and :mod:`conductor.providers.codex`.
 """
 
 from __future__ import annotations
 
 import asyncio
-import importlib
-import inspect
 import json
 import logging
 import os
 import shutil
-from collections.abc import AsyncIterator, Mapping
+import signal
+import tempfile
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
-from pydantic import BaseModel
-
-from conductor.engine.checkpoint import _conductor_run_dir
 from conductor.exceptions import ProviderError, ValidationError
 from conductor.executor.output import parse_json_output, validate_output
 from conductor.providers._event_format import (
@@ -34,7 +32,11 @@ from conductor.providers._event_format import (
 )
 from conductor.providers._output_shape import normalize_agent_output
 from conductor.providers._recovery_prompt import build_parse_recovery_prompt
-from conductor.providers._schema import SchemaDepthError, build_prompt_schema_properties
+from conductor.providers._schema import (
+    SchemaDepthError,
+    build_json_schema_properties,
+    build_prompt_schema_properties,
+)
 from conductor.providers.base import AgentOutput, AgentProvider, EventCallback
 from conductor.providers.capabilities import ProviderCapabilities
 from conductor.providers.reasoning import ReasoningEffort, resolve_reasoning_effort
@@ -42,208 +44,285 @@ from conductor.providers.reasoning import ReasoningEffort, resolve_reasoning_eff
 if TYPE_CHECKING:
     from conductor.config.schema import AgentDef, OutputField
 
-
-def _load_optional_symbol(module_names: tuple[str, ...], attr: str) -> Any:
-    """Import ``attr`` from the first available module in ``module_names``."""
-    for mod_name in module_names:
-        with suppress(ImportError):
-            mod = importlib.import_module(mod_name)
-            value = getattr(mod, attr, None)
-            if value is not None:
-                return value
-    return None
-
-
-try:
-    from google.antigravity import (  # ty: ignore[unresolved-import]
-        Agent,
-        CapabilitiesConfig,
-        LocalAgentConfig,
-    )
-    from google.antigravity import types as agy_types  # ty: ignore[unresolved-import]
-
-    ANTIGRAVITY_SDK_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercised via the availability flag
-    ANTIGRAVITY_SDK_AVAILABLE = False
-    Agent: Any = None
-    CapabilitiesConfig: Any = None
-    LocalAgentConfig: Any = None
-    agy_types: Any = None
-
-ModelTarget: Any = (
-    _load_optional_symbol(
-        ("google.antigravity.models", "google.antigravity.types"),
-        "ModelTarget",
-    )
-    if ANTIGRAVITY_SDK_AVAILABLE
-    else None
-)
-GeminiModelOptions: Any = (
-    _load_optional_symbol(
-        ("google.antigravity.models", "google.antigravity.types"),
-        "GeminiModelOptions",
-    )
-    if ANTIGRAVITY_SDK_AVAILABLE
-    else None
-)
-agy_policy: Any = (
-    _load_optional_symbol(
-        (
-            "google.antigravity.hooks",
-            "google.antigravity.policy",
-            "google.antigravity.policies",
-            "google.antigravity",
-        ),
-        "policy",
-    )
-    if ANTIGRAVITY_SDK_AVAILABLE
-    else None
-)
-
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MODEL: Final[str] = "gemini-3.8-flash"
+_CLI_ENV_VAR: Final[str] = "ANTIGRAVITY_CLI_PATH"
+_NOTOOLS_AGENT_NAME: Final[str] = "conductor-notools"
 _MAX_SCHEMA_DEPTH: Final[int] = 10
 _MAX_PARSE_RECOVERY_ATTEMPTS: Final[int] = 2
-_HARNESS_ENV_VAR: Final[str] = "ANTIGRAVITY_HARNESS_PATH"
-_SAVE_DIR_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_SAVE_DIR"
+_MAX_ARG_PROMPT_BYTES: Final[int] = 65_536
+_STREAM_LINE_LIMIT: Final[int] = 16 * 1024 * 1024
+_STDERR_PREVIEW_LIMIT: Final[int] = 4_096
 
-# Conductor's unified effort levels mapped to GeminiModelOptions.thinking_level.
+# Conductor's unified effort levels map 1:1 onto ``agy --effort``.
 _EFFORT_MAP: Final[dict[str, str]] = {
     "low": "low",
     "medium": "medium",
     "high": "high",
-    "xhigh": "extra_high",
+    "xhigh": "xhigh",
 }
 
 
 @dataclass(slots=True)
-class _TurnOutcome:
-    """Collected result of streaming a single ``agent.chat()`` turn."""
-
-    final_text: str
-    structured_output: Any
-    interrupted: bool
-    turn_count: int
-    usage: Any = None
-
-
-@dataclass(slots=True)
 class _UsageSnapshot:
-    """Normalized token counts extracted from Antigravity usage metadata."""
+    """Normalized token counts extracted from ``agy`` stream-json usage payloads."""
 
     input_tokens: int | None = None
     output_tokens: int | None = None
     tokens_used: int | None = None
     cache_read_tokens: int | None = None
 
+    def add(self, other: _UsageSnapshot) -> _UsageSnapshot:
+        """Sum two usage snapshots across in-session parse-recovery turns."""
 
-def _first_int_attr(obj: Any, names: tuple[str, ...]) -> int | None:
-    """Return the first non-boolean integer attribute found on ``obj``."""
-    if obj is None:
-        return None
-    for name in names:
-        val = getattr(obj, name, None)
-        if isinstance(val, int) and not isinstance(val, bool):
-            return val
+        def _sum_opt(a: int | None, b: int | None) -> int | None:
+            if a is None and b is None:
+                return None
+            return (a or 0) + (b or 0)
+
+        inp = _sum_opt(self.input_tokens, other.input_tokens)
+        out = _sum_opt(self.output_tokens, other.output_tokens)
+        tot = _sum_opt(self.tokens_used, other.tokens_used)
+        if tot is None and inp is not None and out is not None:
+            tot = inp + out
+        cached = _sum_opt(self.cache_read_tokens, other.cache_read_tokens)
+        return _UsageSnapshot(
+            input_tokens=inp,
+            output_tokens=out,
+            tokens_used=tot,
+            cache_read_tokens=cached,
+        )
+
+
+@dataclass(slots=True)
+class _TurnOutcome:
+    """Collected result of a single ``agy --output-format stream-json`` invocation."""
+
+    final_text: str
+    structured_output: Any
+    interrupted: bool
+    turn_count: int
+    session_id: str | None
+    resolved_model: str | None
+    usage: _UsageSnapshot
+
+
+def _int_or_none(value: Any) -> int | None:
+    """Return ``value`` when it is a non-boolean integer, otherwise ``None``."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
     return None
 
 
-def _read_usage_object(usage: Any) -> _UsageSnapshot | None:
-    """Extract normalized token counters from an SDK ``UsageMetadata`` object."""
-    if usage is None:
+def _parse_usage_dict(raw: Any) -> _UsageSnapshot | None:
+    """Parse an ``agy`` JSON usage dict into :class:`_UsageSnapshot`."""
+    if not isinstance(raw, Mapping):
         return None
-    inp = _first_int_attr(usage, ("input_tokens", "prompt_tokens", "prompt_token_count"))
-    out = _first_int_attr(
-        usage, ("output_tokens", "completion_tokens", "candidates_token_count")
-    )
-    total = _first_int_attr(usage, ("total_tokens", "total_token_count"))
-    cached = _first_int_attr(
-        usage, ("cache_read_tokens", "cached_input_tokens", "cached_content_token_count")
-    )
-    if total is None and inp is not None and out is not None:
-        total = inp + out
-    if inp is None and out is None and total is None and cached is None:
+    inp = _int_or_none(raw.get("input_tokens"))
+    if inp is None:
+        inp = _int_or_none(raw.get("prompt_tokens"))
+    out = _int_or_none(raw.get("output_tokens"))
+    if out is None:
+        out = _int_or_none(raw.get("completion_tokens"))
+    tot = _int_or_none(raw.get("total_tokens"))
+    if tot is None and inp is not None and out is not None:
+        tot = inp + out
+    cached = _int_or_none(raw.get("cache_read_tokens"))
+    if cached is None:
+        cached = _int_or_none(raw.get("cache_read_input_tokens"))
+    if inp is None and out is None and tot is None and cached is None:
         return None
     return _UsageSnapshot(
         input_tokens=inp,
         output_tokens=out,
-        tokens_used=total,
+        tokens_used=tot,
         cache_read_tokens=cached,
     )
 
 
-def _extract_conversation_id(sdk_agent: Any) -> str | None:
-    """Read the active conversation ID from an initialized ``Agent`` instance."""
-    direct = getattr(sdk_agent, "conversation_id", None)
-    if direct:
-        return str(direct)
-    conversation = getattr(sdk_agent, "conversation", None)
-    conv_id = getattr(conversation, "id", None) or getattr(
-        conversation, "conversation_id", None
+def find_agy_cli(explicit_path: str | Path | None = None) -> str | None:
+    """Locate the ``agy`` CLI executable.
+
+    Resolution order:
+    1. Explicit ``cli_path`` passed to :class:`AntigravityProvider`.
+    2. ``$ANTIGRAVITY_CLI_PATH`` environment variable (if set, must exist; does
+       not silently fall back to another binary on a typo).
+    3. ``shutil.which("agy")`` on ``PATH``.
+    4. Standard per-user and system install locations created by ``agy install``.
+
+    Args:
+        explicit_path: Optional explicit path configured on the provider.
+
+    Returns:
+        Resolved path to the ``agy`` executable, or ``None`` if not found.
+    """
+    if explicit_path is not None:
+        candidate = Path(explicit_path).expanduser()
+        if candidate.is_file():
+            return str(candidate)
+        logger.warning("Configured agy cli_path=%r does not exist.", str(explicit_path))
+        return None
+
+    env_override = os.environ.get(_CLI_ENV_VAR)
+    if env_override is not None and env_override.strip():
+        candidate = Path(env_override.strip()).expanduser()
+        if candidate.is_file():
+            return str(candidate)
+        logger.warning(
+            "%s=%r does not point to an existing executable.",
+            _CLI_ENV_VAR,
+            env_override,
+        )
+        return None
+
+    which_hit = shutil.which("agy")
+    if which_hit:
+        return which_hit
+
+    home = Path.home()
+    for fallback in (
+        home / ".local" / "bin" / "agy",
+        home / ".antigravity" / "bin" / "agy",
+        Path("/usr/local/bin/agy"),
+        Path("/opt/homebrew/bin/agy"),
+        Path("/usr/bin/agy"),
+    ):
+        if fallback.is_file():
+            return str(fallback)
+
+    return None
+
+
+def _write_notools_agent_dir(
+    base_dir: Path,
+    system_prompt: str | None,
+    *,
+    allow_finish: bool = False,
+) -> None:
+    """Write a temporary ``conductor-notools`` Markdown agent definition.
+
+    Passing ``--add-dir <base_dir> --agent conductor-notools`` disables all
+    workspace/shell/browser built-in tools and ambient MCP/plugin customizations
+    for agents that explicitly set ``tools: []``. When ``allow_finish`` is
+    ``True`` (because ``--json-schema`` is active), ``finish`` is retained so
+    ``agy`` can record the schema-validated ``structured_output`` payload on the
+    first turn without reminder retries.
+    """
+    agents_dir = base_dir / ".agents" / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    instructions = (
+        system_prompt.strip()
+        if system_prompt and system_prompt.strip()
+        else "Follow the user's instructions carefully and accurately."
     )
-    return str(conv_id) if conv_id else None
+    tools_yaml = "[finish]" if allow_finish else "[]"
+    content = (
+        "---\n"
+        f"name: {_NOTOOLS_AGENT_NAME}\n"
+        "description: Conductor toolless workflow agent\n"
+        "mainAgent: true\n"
+        f"tools: {tools_yaml}\n"
+        "inheritCustomizations: false\n"
+        "---\n"
+        "# System Prompt\n\n"
+        f"{instructions}\n"
+    )
+    (agents_dir / f"{_NOTOOLS_AGENT_NAME}.md").write_text(content, encoding="utf-8")
 
 
-def _format_tool_name(chunk: Any) -> str:
-    """Format a ``ToolCall`` or ``ToolResult`` tool identifier as a clean string."""
-    raw_name = getattr(chunk, "name", None)
-    if raw_name is None:
-        name = "unknown"
-    else:
-        name = str(getattr(raw_name, "value", raw_name))
-    server_name = getattr(chunk, "server_name", None)
-    if server_name:
-        return f"{server_name}/{name}"
-    return name
+def _classify_cli_error_suggestion(detail: str) -> str:
+    """Return an actionable operator hint for a failed ``agy`` invocation."""
+    lower = detail.lower()
+    if any(
+        k in lower
+        for k in ("not signed in", "sign in", "authentication", "unauthenticated", "api key")
+    ):
+        return (
+            "Run `agy` interactively in your terminal once to sign in with your "
+            "Antigravity subscription, then retry."
+        )
+    if "unknown model" in lower or "available models" in lower or "--model" in lower:
+        return (
+            "Run `agy models` to list model IDs available to your Antigravity "
+            "subscription and update `default_model` / `model`."
+        )
+    if "effort" in lower or "thinking" in lower:
+        return (
+            "Not every model offers every effort variant (for example, "
+            "`gemini-3.8-flash` supports low/medium/high while `gemini-4-hydrogen` "
+            "and `gemini-4-neon` also support xhigh). Check `agy models`."
+        )
+    return "Verify that `agy` is signed in (`agy models`) and check network connectivity."
 
 
-def _is_chunk_kind(chunk: Any, kind_name: str) -> bool:
-    """Match an Antigravity stream chunk by SDK class or class name."""
-    sdk_cls = getattr(agy_types, kind_name, None) if agy_types is not None else None
-    if isinstance(sdk_cls, type) and isinstance(chunk, sdk_cls):
-        return True
-    return type(chunk).__name__ == kind_name
+def _is_retryable_message(message: str) -> bool:
+    """Classify transient network, rate-limit, and 5xx errors as retryable."""
+    lower = message.lower()
+    retryable_markers = (
+        "429",
+        "rate limit",
+        "resource_exhausted",
+        "quota",
+        "500",
+        "502",
+        "503",
+        "504",
+        "unavailable",
+        "deadline exceeded",
+        "connection reset",
+        "temporarily unavailable",
+        "timed out",
+    )
+    return any(marker in lower for marker in retryable_markers)
 
 
 class AntigravityProvider(AgentProvider):
-    """Google Antigravity SDK provider.
+    """Google Antigravity CLI provider.
 
-    Executes agents locally using ``google.antigravity.Agent`` and
-    ``LocalAgentConfig``, streaming semantic chunks (thoughts, text deltas,
-    tool calls, and tool results) into Conductor's canonical event stream.
+    Spawns the local ``agy`` CLI in headless ``--output-format stream-json``
+    mode so workflows run against the user's logged-in ``agy`` subscription
+    (or any auth method configured in ``agy``) with streaming tool events,
+    structured JSON schema output, reasoning effort, and conversation resume.
     """
 
     CAPABILITIES = ProviderCapabilities(
         tier="experimental",
-        # Workflow-level ``runtime.mcp_servers`` (stdio and streamable HTTP)
-        # are translated onto ``LocalAgentConfig.mcp_servers``.
-        mcp_tools=True,
-        # Per-agent ``tools: []`` disables all built-in and MCP tools.
-        # Non-empty ``tools: [<names>]`` allowlists are refused because
-        # workflow tool names do not map 1:1 to Antigravity BuiltinTools.
+        # Like ``claude-agent-sdk`` and ``codex``, MCP servers are managed by
+        # ``agy``'s own config (`agy mcp` / `~/.gemini/config/mcp_config.json`)
+        # rather than per-session CLI flags; ``runtime.mcp_servers`` is refused.
+        mcp_tools=False,
+        # Per-agent ``tools: []`` disables all tools via an isolated custom
+        # agent definition. Non-empty ``tools: [<names>]`` allowlists are
+        # refused because workflow tool names do not map to ``agy`` tool IDs.
         workflow_tools_passthrough=False,
-        # ``response.chunks`` yields Text, Thought, ToolCall, and ToolResult
-        # items incrementally during turn execution.
+        # ``agy --output-format stream-json`` emits NDJSON ``init``,
+        # ``step_update``, and ``result`` lines incrementally over stdout.
         streaming_events=True,
-        # ``Thought`` chunks are surfaced as ``agent_reasoning`` events.
-        agent_reasoning_events=True,
-        # Mapped onto ``GeminiModelOptions(thinking_level=...)``.
+        # ``agy`` stream-json reports ``thinking_tokens`` in ``usage``; raw
+        # thought text is forwarded when present on ``step_update``, but is not
+        # emitted across all subscription models, so declare ``False`` honestly.
+        agent_reasoning_events=False,
+        # Forwarded directly via ``agy --effort <level>``.
         reasoning_effort=("low", "medium", "high", "xhigh"),
-        # Enforced via prompt schema injection plus in-session parse recovery
-        # (with optional SDK structured_output fast-path when returned).
+        # Enforced via ``agy --json-schema`` plus prompt schema injection and
+        # in-session ``--conversation`` parse recovery, matching ``codex`` and
+        # ``claude-agent-sdk``.
         structured_output="prompt_injection",
-        # ``interrupt_signal`` cancels the active turn and returns partial output.
+        # ``interrupt_signal`` terminates the active ``agy`` subprocess and
+        # returns accumulated partial output.
         interrupt=True,
-        # Enforced across chat startup and chunk streaming via monotonic deadline.
+        # Enforced via monotonic wall-clock deadline across subprocess startup,
+        # NDJSON streaming, and parse-recovery turns.
         max_session_seconds=True,
-        # Trajectories persist under ``save_dir`` and reattach via ``conversation_id``.
+        # ``conversation_id`` is captured from the initial ``init`` event and
+        # reattached via ``agy --conversation <id>`` on ``conductor resume``.
         checkpoint_resume=True,
-        # Token usage is extracted from ``agent.conversation.total_usage`` / ``response.usage``.
+        # Token counts (input, output, cache_read, total) come from ``result.usage``.
         usage_tracking=True,
-        # Each ``execute()`` manages an isolated ``Agent`` context.
+        # Each ``execute()`` spawns an isolated ``agy`` subprocess and conversation.
         concurrent_safe=True,
-        upstream_pin="google-antigravity>=0.1.24",
+        upstream_pin="agy-cli",
         maintainer="unassigned (experimental)",
     )
 
@@ -253,131 +332,87 @@ class AntigravityProvider(AgentProvider):
         mcp_servers: dict[str, Any] | None = None,
         max_session_seconds: float | None = None,
         default_reasoning_effort: ReasoningEffort | None = None,
-        skill_directories: list[str] | None = None,
-        save_dir: str | Path | None = None,
-        vertex: bool | None = None,
-        api_key: str | None = None,
-        project: str | None = None,
-        location: str | None = None,
+        cli_path: str | Path | None = None,
+        **_ignored: Any,
     ) -> None:
-        """Initialize the Antigravity provider.
+        """Initialize the Antigravity CLI provider.
 
         Args:
-            model: Default Gemini model identifier when an agent omits ``model:``.
-            mcp_servers: Workflow-level MCP server configurations.
+            model: Default ``agy`` model identifier when an agent omits ``model:``.
+            mcp_servers: Workflow MCP server map (must be empty/``None``;
+                non-empty maps are rejected because ``agy`` manages MCP servers
+                through ``agy mcp``).
             max_session_seconds: Default wall-clock session timeout in seconds.
             default_reasoning_effort: Workflow-wide default reasoning effort.
-            skill_directories: Resolved absolute skill directory paths forwarded
-                as ``skills_paths`` on ``LocalAgentConfig``.
-            save_dir: Directory where Antigravity persists conversation
-                trajectories for ``conductor resume``. Defaults to
-                ``$CONDUCTOR_ANTIGRAVITY_SAVE_DIR`` or
-                ``<conductor_tmp>/antigravity-sessions``.
-            vertex: Optional Vertex AI mode flag forwarded to ``LocalAgentConfig``.
-            api_key: Optional API key forwarded to ``LocalAgentConfig``.
-            project: Optional GCP project ID for Vertex AI mode.
-            location: Optional GCP location/region for Vertex AI mode.
+            cli_path: Optional explicit path to the ``agy`` binary.
+            **_ignored: Unused runtime kwargs accepted for factory uniformity.
 
         Raises:
-            ProviderError: If the ``google-antigravity`` package is not installed.
+            ProviderError: If non-empty ``mcp_servers`` are supplied.
         """
-        if not ANTIGRAVITY_SDK_AVAILABLE:
+        if mcp_servers:
             raise ProviderError(
-                "The 'google-antigravity' package is required for the antigravity "
-                "provider but is not installed.",
-                suggestion="Install it with: uv add 'google-antigravity>=0.1.24'",
+                "antigravity does not support workflow MCP servers "
+                f"(received {sorted(mcp_servers)!r}).",
+                suggestion=(
+                    "Configure MCP servers via `agy mcp` (~/.gemini/config/mcp_config.json), "
+                    "remove `runtime.mcp_servers`, or use the `copilot` or `claude` provider."
+                ),
             )
 
         self._default_model = model or _DEFAULT_MODEL
-        self._mcp_servers: dict[str, Any] = dict(mcp_servers or {})
         self._max_session_seconds = max_session_seconds
         self._default_reasoning_effort = default_reasoning_effort
-        self._skill_directories: list[str] = list(skill_directories or [])
-        self._save_dir = Path(save_dir) if save_dir is not None else None
-        self._vertex = vertex
-        self._api_key = api_key
-        self._project = project
-        self._location = location
+        self._cli_path = Path(cli_path) if cli_path is not None else None
 
         self._session_ids: dict[str, str] = {}
         self._resume_session_ids: dict[str, str] = {}
 
     def get_session_ids(self) -> dict[str, str]:
-        """Return checkpointable conversation IDs keyed by agent name."""
+        """Return checkpointable ``agy`` conversation IDs keyed by agent name."""
         return {**self._resume_session_ids, **self._session_ids}
 
     def set_resume_session_ids(self, ids: dict[str, str]) -> None:
-        """Store checkpoint conversation IDs to resume on subsequent executions."""
+        """Store checkpoint conversation IDs to resume via ``--conversation``."""
         self._resume_session_ids = dict(ids or {})
 
     async def close(self) -> None:
-        """Clean up provider resources (each execution manages its own Agent context)."""
+        """Clean up provider resources (each execution manages its own subprocess)."""
 
     async def validate_connection(self) -> bool:
-        """Verify that ``google-antigravity`` is importable and its harness binary exists.
+        """Verify that the ``agy`` CLI binary is installed and locatable.
 
-        Follows the same offline readiness check as ``claude-agent-sdk``: avoids
-        making a billable network call at startup while catching missing wheel
-        binaries or broken ``ANTIGRAVITY_HARNESS_PATH`` overrides immediately.
+        Mirrors ``claude-agent-sdk``: performs a fast offline binary lookup
+        rather than spending subscription quota on a live inference call at
+        provider creation time. Authentication or model errors surface clearly
+        on the first ``execute()`` call.
 
         Returns:
-            ``True`` when the SDK and runtime binary are locatable, ``False`` otherwise.
+            ``True`` when the ``agy`` binary is found, ``False`` otherwise.
         """
-        if not ANTIGRAVITY_SDK_AVAILABLE:
-            return False
-
-        explicit_harness = os.environ.get(_HARNESS_ENV_VAR)
-        if explicit_harness is not None:
-            candidate = Path(explicit_harness).expanduser()
-            if candidate.is_file():
-                return True
-            logger.warning(
-                "%s=%r does not point to an existing file.",
-                _HARNESS_ENV_VAR,
-                explicit_harness,
-            )
-            return False
-
-        # Probe bundled wheel directories inside google.antigravity.
-        try:
-            import google.antigravity as agy_pkg  # ty: ignore[unresolved-import]
-
-            pkg_file = getattr(agy_pkg, "__file__", None)
-            if pkg_file:
-                pkg_dir = Path(pkg_file).resolve().parent
-                for pattern in ("*localharness*", "bin/*", "_bundled/*"):
-                    for entry in pkg_dir.rglob(pattern):
-                        if entry.is_file():
-                            return True
-        except Exception:
-            logger.debug("Bundled Antigravity harness probe failed", exc_info=True)
-
-        for binary_name in ("localharness", "agy"):
-            if shutil.which(binary_name):
-                return True
+        resolved = find_agy_cli(self._cli_path)
+        if resolved is not None:
+            return True
 
         logger.warning(
-            "Antigravity runtime binary not found in the google-antigravity wheel, "
-            "on PATH ('localharness' / 'agy'), or via %s. Install platform wheels "
-            "with `pip install google-antigravity`.",
-            _HARNESS_ENV_VAR,
+            "Antigravity CLI ('agy') not found on PATH, in ~/.local/bin/agy, or via %s. "
+            "Install `agy` and sign in with your subscription before running workflows.",
+            _CLI_ENV_VAR,
         )
         return False
 
-    def _resolve_save_dir(self) -> Path:
-        """Resolve and create the directory used for trajectory persistence."""
-        if self._save_dir is not None:
-            base = self._save_dir
-        else:
-            env_dir = os.environ.get(_SAVE_DIR_ENV_VAR, "").strip()
-            base = (
-                Path(env_dir)
-                if env_dir
-                else _conductor_run_dir() / "antigravity-sessions"
-            )
-        resolved = base.expanduser().resolve()
-        resolved.mkdir(parents=True, exist_ok=True)
-        return resolved
+    def _require_cli_path(self) -> str:
+        """Return the resolved ``agy`` path or raise :class:`ProviderError`."""
+        resolved = find_agy_cli(self._cli_path)
+        if resolved is not None:
+            return resolved
+        raise ProviderError(
+            "Antigravity CLI ('agy') not found.",
+            suggestion=(
+                "Ensure `agy` is installed and on PATH (or set ANTIGRAVITY_CLI_PATH), "
+                "and run `agy` once to sign in with your subscription."
+            ),
+        )
 
     def _resolve_effort(self, agent: AgentDef) -> str | None:
         """Resolve and validate ``reasoning.effort`` for ``agent``."""
@@ -393,90 +428,15 @@ class AntigravityProvider(AgentProvider):
             )
         return mapped
 
-    def _build_model_spec(self, model_name: str, thinking_level: str | None) -> Any:
-        """Build the ``model`` argument passed to ``LocalAgentConfig``.
+    @staticmethod
+    def _resolve_disable_tools(tools: list[str] | None, agent: AgentDef) -> bool:
+        """Return ``True`` when all tools should be disabled, or raise on non-empty allowlist.
 
-        When no reasoning effort is requested, passes the plain model string
-        so the SDK applies the model's native default. When an effort is set
-        and ``ModelTarget`` / ``GeminiModelOptions`` are available, wraps both
-        into ``ModelTarget(name=..., options=GeminiModelOptions(...))``.
-        """
-        if thinking_level is None:
-            return model_name
-        if ModelTarget is not None and GeminiModelOptions is not None:
-            options = GeminiModelOptions(thinking_level=thinking_level)
-            return ModelTarget(name=model_name, options=options)
-        return model_name
-
-    def _build_mcp_servers(self) -> list[Any]:
-        """Translate Conductor MCP server configs (dict or ``MCPServerDef``) into SDK types."""
-        if not self._mcp_servers:
-            return []
-
-        stdio_cls = getattr(agy_types, "McpStdioServer", None) if agy_types else None
-        http_cls = (
-            getattr(agy_types, "McpStreamableHttpServer", None) if agy_types else None
-        )
-
-        def _field(obj: Any, key: str, default: Any = None) -> Any:
-            if isinstance(obj, Mapping):
-                return obj.get(key, default)
-            return getattr(obj, key, default)
-
-        servers: list[Any] = []
-        for name, srv in self._mcp_servers.items():
-            srv_type = _field(srv, "type", "stdio") or "stdio"
-            if srv_type == "stdio":
-                if stdio_cls is None:
-                    raise ProviderError(
-                        "Installed google-antigravity SDK does not expose McpStdioServer."
-                    )
-                command = _field(srv, "command")
-                args = _field(srv, "args") or []
-                env = _field(srv, "env")
-                kwargs: dict[str, Any] = {
-                    "name": name,
-                    "command": command,
-                    "args": list(args),
-                }
-                if env:
-                    kwargs["env"] = dict(env)
-                servers.append(stdio_cls(**kwargs))
-            elif srv_type == "http":
-                if http_cls is None:
-                    raise ProviderError(
-                        "Installed google-antigravity SDK does not expose "
-                        "McpStreamableHttpServer."
-                    )
-                url = _field(srv, "url")
-                headers = _field(srv, "headers")
-                kwargs = {"name": name, "url": url}
-                if headers:
-                    kwargs["headers"] = dict(headers)
-                servers.append(http_cls(**kwargs))
-            else:
-                raise ProviderError(
-                    f"MCP server '{name}' uses type={srv_type!r}, which the "
-                    "antigravity provider does not support (legacy SSE was "
-                    "replaced by Streamable HTTP in google-antigravity).",
-                    suggestion="Use `type: stdio` or `type: http` (Streamable HTTP).",
-                )
-        return servers
-
-    def _resolve_tool_config(
-        self,
-        tools: list[str] | None,
-        agent: AgentDef,
-    ) -> tuple[Any, list[Any] | None, list[Any]]:
-        """Resolve ``(capabilities, policies, mcp_servers)`` for ``agent``.
-
-        * ``agent.tools is None`` (and no workflow-level tool allowlist): grants
-          full ``CapabilitiesConfig()``, permissive unattended ``allow_all``
-          policy when available, and all configured ``runtime.mcp_servers``.
-        * ``tools == []`` or ``agent.tools == []``: disables all built-in tools
-          via ``CapabilitiesConfig(enabled_tools=[])`` and attaches no MCP servers.
-        * Non-empty allowlist: raises ``ProviderError`` loudly rather than
-          silently granting broader or mismatched native tools.
+        * ``agent.tools is None`` and ``tools is None``: full ``agy`` toolset
+          with ``--dangerously-skip-permissions`` for unattended execution.
+        * ``agent.tools == []`` or ``tools == []``: disable all tools via an
+          isolated ``conductor-notools`` custom agent definition.
+        * Non-empty allowlist: raise :class:`ProviderError` loudly.
         """
         raw_agent_tools = agent.tools
         if raw_agent_tools is not None:
@@ -484,13 +444,13 @@ class AntigravityProvider(AgentProvider):
                 raise ProviderError(
                     f"Agent '{agent.name}' declares tools={raw_agent_tools!r}, but "
                     "antigravity does not support per-agent workflow tool allowlists "
-                    "(workflow tool names do not translate to Antigravity BuiltinTools).",
+                    "(workflow tool names do not translate to Antigravity CLI tool IDs).",
                     suggestion=(
-                        "Remove the 'tools:' field to grant default Antigravity "
-                        "capabilities, or set 'tools: []' to disable all tools."
+                        "Remove the 'tools:' field to grant default Antigravity CLI "
+                        "tools, or set 'tools: []' to disable all tools."
                     ),
                 )
-            return CapabilitiesConfig(enabled_tools=[]), None, []
+            return True
 
         if tools is not None:
             if len(tools) > 0:
@@ -502,65 +462,34 @@ class AntigravityProvider(AgentProvider):
                         "or set per-agent 'tools: []' to disable tools."
                     ),
                 )
-            return CapabilitiesConfig(enabled_tools=[]), None, []
+            return True
 
-        capabilities = CapabilitiesConfig()
-        policies: list[Any] | None = None
-        allow_all = getattr(agy_policy, "allow_all", None) if agy_policy is not None else None
-        if callable(allow_all):
-            policies = [allow_all()]
-        mcp_servers = self._build_mcp_servers()
-        return capabilities, policies, mcp_servers
+        return False
 
-    def _build_prompt_schema(self, output: dict[str, OutputField]) -> dict[str, Any]:
-        """Build the prompt-facing JSON schema description for ``agent.output``."""
+    @staticmethod
+    def _build_json_schema(output: dict[str, OutputField]) -> dict[str, Any]:
+        """Build the root ``object`` JSON Schema passed to ``agy --json-schema``."""
         try:
-            return build_prompt_schema_properties(
-                output, depth=0, max_depth=_MAX_SCHEMA_DEPTH
-            )
+            properties = build_json_schema_properties(output, depth=0, max_depth=_MAX_SCHEMA_DEPTH)
         except SchemaDepthError as exc:
             raise ProviderError(
                 f"Output schema nesting exceeds {_MAX_SCHEMA_DEPTH} levels"
             ) from exc
-
-    def _build_local_config(
-        self,
-        agent: AgentDef,
-        model_spec: Any,
-        *,
-        capabilities: Any,
-        policies: list[Any] | None,
-        mcp_servers: list[Any],
-        save_dir: Path,
-        resume_session_id: str | None,
-    ) -> Any:
-        """Assemble ``LocalAgentConfig`` for a single agent execution."""
-        kwargs: dict[str, Any] = {
-            "model": model_spec,
-            "capabilities": capabilities,
-            "save_dir": str(save_dir),
+        return {
+            "type": "object",
+            "properties": properties,
+            "required": list(output.keys()),
         }
-        if agent.system_prompt:
-            kwargs["system_instructions"] = agent.system_prompt
-        if agent.working_dir:
-            kwargs["workspaces"] = [agent.working_dir]
-        if policies:
-            kwargs["policies"] = policies
-        if mcp_servers:
-            kwargs["mcp_servers"] = mcp_servers
-        if self._skill_directories:
-            kwargs["skills_paths"] = list(self._skill_directories)
-        if resume_session_id:
-            kwargs["conversation_id"] = resume_session_id
-        if self._vertex is not None:
-            kwargs["vertex"] = self._vertex
-        if self._api_key is not None:
-            kwargs["api_key"] = self._api_key
-        if self._project is not None:
-            kwargs["project"] = self._project
-        if self._location is not None:
-            kwargs["location"] = self._location
-        return LocalAgentConfig(**kwargs)
+
+    @staticmethod
+    def _build_prompt_schema(output: dict[str, OutputField]) -> dict[str, Any]:
+        """Build the human-readable prompt schema used for prompt injection & recovery."""
+        try:
+            return build_prompt_schema_properties(output, depth=0, max_depth=_MAX_SCHEMA_DEPTH)
+        except SchemaDepthError as exc:
+            raise ProviderError(
+                f"Output schema nesting exceeds {_MAX_SCHEMA_DEPTH} levels"
+            ) from exc
 
     @staticmethod
     def _safe_emit(
@@ -574,26 +503,37 @@ class AntigravityProvider(AgentProvider):
         try:
             event_callback(event_type, data)
         except Exception:  # pragma: no cover - defensive
-            logger.debug(
-                "Antigravity event subscriber failed for %s", event_type, exc_info=True
-            )
+            logger.debug("Antigravity event subscriber failed for %s", event_type, exc_info=True)
 
     @staticmethod
-    async def _cancel_response(response: Any) -> None:
-        """Best-effort cancellation of an in-flight ``ChatResponse``."""
-        cancel = getattr(response, "cancel", None)
-        if not callable(cancel):
+    async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+        """Gracefully interrupt then terminate/kill an in-flight ``agy`` subprocess."""
+        if proc.returncode is not None:
             return
+        with suppress(ProcessLookupError, OSError):
+            proc.send_signal(signal.SIGINT)
         try:
-            maybe_coro = cancel()
-            if inspect.isawaitable(maybe_coro):
-                await maybe_coro
-        except Exception:  # pragma: no cover - cancellation is best-effort
-            logger.debug("Antigravity response.cancel() failed", exc_info=True)
+            await asyncio.wait_for(proc.wait(), timeout=1.5)
+            return
+        except TimeoutError:
+            pass
+
+        with suppress(ProcessLookupError, OSError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.5)
+            return
+        except TimeoutError:
+            pass
+
+        with suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
 
     async def _await_with_guards(
         self,
-        awaitable: Any,
+        coro: Any,
         *,
         agent_name: str,
         max_session_seconds: float | None,
@@ -601,16 +541,13 @@ class AntigravityProvider(AgentProvider):
         turn_count: int,
         interrupt_signal: asyncio.Event | None,
     ) -> tuple[Any, bool]:
-        """Await ``awaitable`` while racing ``interrupt_signal`` and ``deadline``.
-
-        Returns ``(result, interrupted)``. Raises ``ProviderError`` if ``deadline``
-        expires before completion.
-        """
+        """Race ``coro`` against ``interrupt_signal`` and monotonic ``deadline``."""
         loop = asyncio.get_running_loop()
         timeout: float | None = None
         if deadline is not None:
             remaining = deadline - loop.time()
             if remaining <= 0:
+                coro.close()
                 raise ProviderError(
                     f"Agent '{agent_name}' exceeded maximum session duration of "
                     f"{max_session_seconds:.0f}s after {turn_count} turn(s)",
@@ -621,8 +558,8 @@ class AntigravityProvider(AgentProvider):
         if interrupt_signal is None:
             try:
                 if timeout is not None:
-                    return await asyncio.wait_for(awaitable, timeout=timeout), False
-                return await awaitable, False
+                    return await asyncio.wait_for(coro, timeout=timeout), False
+                return await coro, False
             except TimeoutError as exc:
                 raise ProviderError(
                     f"Agent '{agent_name}' exceeded maximum session duration of "
@@ -631,11 +568,10 @@ class AntigravityProvider(AgentProvider):
                 ) from exc
 
         if interrupt_signal.is_set():
-            if inspect.iscoroutine(awaitable):
-                awaitable.close()
+            coro.close()
             return None, True
 
-        main_task = asyncio.ensure_future(awaitable)
+        main_task = asyncio.ensure_future(coro)
         interrupt_task = asyncio.create_task(interrupt_signal.wait())
         try:
             done, _ = await asyncio.wait(
@@ -644,7 +580,6 @@ class AntigravityProvider(AgentProvider):
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
-                # Timed out before either completed.
                 main_task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await main_task
@@ -665,262 +600,483 @@ class AntigravityProvider(AgentProvider):
                 with suppress(asyncio.CancelledError, Exception):
                     await interrupt_task
 
-    async def _try_extract_structured(self, response: Any) -> Any:
-        """Read pre-parsed structured output from ``response`` if the SDK provides one."""
-        attr = getattr(response, "structured_output", None)
-        if attr is None:
-            return None
-        try:
-            value = attr() if callable(attr) else attr
-            if inspect.isawaitable(value):
-                value = await value
-            return value
-        except Exception:
-            logger.debug(
-                "Antigravity response.structured_output() unavailable; falling back to text parse",
-                exc_info=True,
-            )
-            return None
-
-    async def _run_turn(
+    def _build_cli_args(
         self,
-        sdk_agent: Any,
+        cli_path: str,
         prompt: str,
         *,
-        agent_name: str,
-        session_id: str | None,
+        model_name: str,
+        effort: str | None,
+        json_schema: dict[str, Any] | None,
+        conversation_id: str | None,
+        disable_tools: bool,
+        notools_dir: Path | None,
+        use_stdin_stream: bool,
+    ) -> list[str]:
+        """Construct the ``agy`` command-line invocation for a single turn."""
+        args: list[str] = [
+            cli_path,
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            f"--model={model_name}",
+        ]
+        if effort is not None:
+            args.append(f"--effort={effort}")
+        if json_schema is not None:
+            args.append(f"--json-schema={json.dumps(json_schema, separators=(',', ':'))}")
+        if conversation_id is not None:
+            args.append(f"--conversation={conversation_id}")
+        elif disable_tools and notools_dir is not None:
+            args.extend(
+                [
+                    f"--add-dir={notools_dir}",
+                    f"--agent={_NOTOOLS_AGENT_NAME}",
+                ]
+            )
+
+        if not disable_tools:
+            args.append("--dangerously-skip-permissions")
+
+        if use_stdin_stream:
+            args.extend(["--input-format", "stream-json"])
+        else:
+            # Attach the prompt with ``=`` so prompts starting with ``-`` are
+            # never misinterpreted as CLI flags by Go's flag parser.
+            args.append(f"--print={prompt}")
+        return args
+
+    async def _run_cli_turn(
+        self,
+        cli_path: str,
+        prompt: str,
+        *,
+        agent: AgentDef,
+        model_name: str,
+        effort: str | None,
+        json_schema: dict[str, Any] | None,
+        conversation_id: str | None,
+        disable_tools: bool,
         max_session_seconds: float | None,
         deadline: float | None,
         interrupt_signal: asyncio.Event | None,
         event_callback: EventCallback | None,
         starting_turn_count: int = 0,
     ) -> _TurnOutcome:
-        """Send ``prompt`` via ``sdk_agent.chat()`` and stream all chunks."""
+        """Spawn ``agy`` for one turn and stream its NDJSON events."""
+        session_id: str | None = conversation_id
+        resolved_model: str | None = model_name
         self._safe_emit(
             event_callback,
             "agent_turn_start",
             {"turn": "awaiting_model", "session_id": session_id},
         )
 
-        response, interrupted = await self._await_with_guards(
-            sdk_agent.chat(prompt),
-            agent_name=agent_name,
-            max_session_seconds=max_session_seconds,
-            deadline=deadline,
-            turn_count=starting_turn_count,
-            interrupt_signal=interrupt_signal,
+        prompt_bytes = prompt.encode("utf-8")
+        use_stdin_stream = len(prompt_bytes) > _MAX_ARG_PROMPT_BYTES
+
+        temp_ctx = (
+            tempfile.TemporaryDirectory(prefix="conductor-agy-agent-")
+            if (disable_tools and conversation_id is None)
+            else None
         )
-        if interrupted or response is None:
-            return _TurnOutcome(
-                final_text="",
-                structured_output=None,
-                interrupted=True,
-                turn_count=starting_turn_count,
+        try:
+            notools_dir: Path | None = None
+            if temp_ctx is not None:
+                notools_dir = Path(temp_ctx.name)
+                _write_notools_agent_dir(
+                    notools_dir,
+                    agent.system_prompt,
+                    allow_finish=json_schema is not None,
+                )
+
+            cmd = self._build_cli_args(
+                cli_path,
+                prompt,
+                model_name=model_name,
+                effort=effort,
+                json_schema=json_schema,
+                conversation_id=conversation_id,
+                disable_tools=disable_tools,
+                notools_dir=notools_dir,
+                use_stdin_stream=use_stdin_stream,
             )
 
-        turn_count = starting_turn_count
-        in_model_turn = False
-        all_text_parts: list[str] = []
-        step_text_parts: list[str] = []
-        pending_tools: dict[str, str] = {}
-
-        chunks_attr = getattr(response, "chunks", None)
-        if chunks_attr is not None:
-            chunk_iter: AsyncIterator[Any] = chunks_attr.__aiter__()
-            use_rich_chunks = True
-        elif hasattr(response, "__aiter__"):
-            chunk_iter = response.__aiter__()
-            use_rich_chunks = False
-        else:
-            chunk_iter = None  # type: ignore[assignment]
-            use_rich_chunks = False
-
-        if chunk_iter is not None:
-            while True:
-                try:
-                    chunk, chunk_interrupted = await self._await_with_guards(
-                        chunk_iter.__anext__(),
-                        agent_name=agent_name,
-                        max_session_seconds=max_session_seconds,
-                        deadline=deadline,
-                        turn_count=turn_count,
-                        interrupt_signal=interrupt_signal,
-                    )
-                except StopAsyncIteration:
-                    break
-                except ProviderError:
-                    await self._cancel_response(response)
-                    raise
-
-                if chunk_interrupted:
-                    await self._cancel_response(response)
-                    interrupted = True
-                    break
-
-                if not use_rich_chunks or isinstance(chunk, str):
-                    text = str(chunk)
-                    if text:
-                        if not in_model_turn:
-                            turn_count += 1
-                            in_model_turn = True
-                            self._safe_emit(
-                                event_callback,
-                                "agent_turn_start",
-                                {"turn": turn_count, "session_id": session_id},
-                            )
-                        all_text_parts.append(text)
-                        step_text_parts.append(text)
-                        self._safe_emit(event_callback, "agent_message", {"content": text})
-                elif _is_chunk_kind(chunk, "Thought"):
-                    thought_text = getattr(chunk, "text", None) or ""
-                    if thought_text:
-                        if not in_model_turn:
-                            turn_count += 1
-                            in_model_turn = True
-                            self._safe_emit(
-                                event_callback,
-                                "agent_turn_start",
-                                {"turn": turn_count, "session_id": session_id},
-                            )
-                        self._safe_emit(
-                            event_callback,
-                            "agent_reasoning",
-                            {"content": str(thought_text)},
-                        )
-                elif _is_chunk_kind(chunk, "Text"):
-                    delta = getattr(chunk, "text", None) or ""
-                    if delta:
-                        if not in_model_turn:
-                            turn_count += 1
-                            in_model_turn = True
-                            self._safe_emit(
-                                event_callback,
-                                "agent_turn_start",
-                                {"turn": turn_count, "session_id": session_id},
-                            )
-                        text_str = str(delta)
-                        all_text_parts.append(text_str)
-                        step_text_parts.append(text_str)
-                        self._safe_emit(
-                            event_callback, "agent_message", {"content": text_str}
-                        )
-                elif _is_chunk_kind(chunk, "ToolCall"):
-                    if not in_model_turn:
-                        turn_count += 1
-                        in_model_turn = True
-                        self._safe_emit(
-                            event_callback,
-                            "agent_turn_start",
-                            {"turn": turn_count, "session_id": session_id},
-                        )
-                    tool_name = _format_tool_name(chunk)
-                    call_id = getattr(chunk, "id", None)
-                    if call_id:
-                        pending_tools[str(call_id)] = tool_name
-                    self._safe_emit(
-                        event_callback,
-                        "agent_tool_start",
-                        {
-                            "tool_name": tool_name,
-                            "arguments": format_tool_arguments(getattr(chunk, "args", None)),
-                        },
-                    )
-                elif _is_chunk_kind(chunk, "ToolResult"):
-                    call_id = getattr(chunk, "id", None)
-                    raw_name = getattr(chunk, "name", None)
-                    if raw_name:
-                        tool_name = _format_tool_name(chunk)
-                        if call_id:
-                            pending_tools.pop(str(call_id), None)
-                    elif call_id:
-                        tool_name = pending_tools.pop(str(call_id), "unknown")
-                    else:
-                        tool_name = "unknown"
-
-                    error_text = getattr(chunk, "error", None)
-                    raw_result = (
-                        error_text if error_text is not None else getattr(chunk, "result", None)
-                    )
-                    self._safe_emit(
-                        event_callback,
-                        "agent_tool_complete",
-                        {
-                            "tool_name": tool_name,
-                            "result": extract_tool_result_text(raw_result),
-                        },
-                    )
-                    # A completed tool call hands control back to the model for
-                    # the next reasoning/answer iteration; reset step_text_parts
-                    # so pre-tool chatter does not pollute final JSON output.
-                    in_model_turn = False
-                    step_text_parts = []
-                    self._safe_emit(
-                        event_callback,
-                        "agent_turn_start",
-                        {"turn": "awaiting_model", "session_id": session_id},
-                    )
-
-                # Mirror claude_agent_sdk / codex: check interrupt after processing
-                # the arrived chunk so already-streamed content is preserved.
-                if interrupt_signal is not None and interrupt_signal.is_set():
-                    await self._cancel_response(response)
-                    interrupted = True
-                    break
-        else:
-            # Fallback for non-iterable response stubs exposing ``await response.text()``.
-            text_fn = getattr(response, "text", None)
-            if callable(text_fn):
-                raw_text, text_interrupted = await self._await_with_guards(
-                    text_fn(),
-                    agent_name=agent_name,
-                    max_session_seconds=max_session_seconds,
-                    deadline=deadline,
-                    turn_count=turn_count,
-                    interrupt_signal=interrupt_signal,
+            proc, spawn_interrupted = await self._await_with_guards(
+                asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=(
+                        asyncio.subprocess.PIPE if use_stdin_stream else asyncio.subprocess.DEVNULL
+                    ),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=agent.working_dir or None,
+                    limit=_STREAM_LINE_LIMIT,
+                ),
+                agent_name=agent.name,
+                max_session_seconds=max_session_seconds,
+                deadline=deadline,
+                turn_count=starting_turn_count,
+                interrupt_signal=interrupt_signal,
+            )
+            if spawn_interrupted or proc is None:
+                return _TurnOutcome(
+                    final_text="",
+                    structured_output=None,
+                    interrupted=True,
+                    turn_count=starting_turn_count,
+                    session_id=session_id,
+                    resolved_model=resolved_model,
+                    usage=_UsageSnapshot(),
                 )
-                if text_interrupted:
-                    await self._cancel_response(response)
-                    interrupted = True
-                elif raw_text:
-                    turn_count += 1
-                    text_str = str(raw_text)
-                    step_text_parts.append(text_str)
-                    all_text_parts.append(text_str)
-                    self._safe_emit(
-                        event_callback,
-                        "agent_turn_start",
-                        {"turn": turn_count, "session_id": session_id},
-                    )
-                    self._safe_emit(
-                        event_callback, "agent_message", {"content": text_str}
-                    )
 
-        structured = None if interrupted else await self._try_extract_structured(response)
-        final_text = "".join(step_text_parts) if step_text_parts else "".join(all_text_parts)
+            try:
+                if use_stdin_stream and proc.stdin is not None:
+                    ndjson_msg = (
+                        json.dumps(
+                            {
+                                "type": "user",
+                                "message": {"role": "user", "content": prompt},
+                            },
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        + b"\n"
+                    )
+                    proc.stdin.write(ndjson_msg)
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+
+                turn_count = starting_turn_count
+                in_model_turn = False
+                interrupted = False
+                all_text_parts: list[str] = []
+                step_text_parts: list[str] = []
+                non_json_lines: list[str] = []
+                started_tool_steps: set[int] = set()
+                running_usage = _UsageSnapshot()
+                result_usage: _UsageSnapshot | None = None
+                structured_output: Any = None
+                result_response: str | None = None
+                seen_result = False
+
+                assert proc.stdout is not None
+                while True:
+                    try:
+                        raw_line, line_interrupted = await self._await_with_guards(
+                            proc.stdout.readline(),
+                            agent_name=agent.name,
+                            max_session_seconds=max_session_seconds,
+                            deadline=deadline,
+                            turn_count=turn_count,
+                            interrupt_signal=interrupt_signal,
+                        )
+                    except ProviderError:
+                        await self._terminate_process(proc)
+                        raise
+
+                    if line_interrupted:
+                        await self._terminate_process(proc)
+                        interrupted = True
+                        break
+
+                    if not raw_line:
+                        break
+
+                    line_str = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line_str:
+                        continue
+
+                    try:
+                        payload = json.loads(line_str)
+                    except json.JSONDecodeError:
+                        logger.debug("Non-JSON stdout line from agy: %r", line_str[:200])
+                        if len(non_json_lines) < 30:
+                            non_json_lines.append(line_str)
+                        else:
+                            non_json_lines.pop(0)
+                            non_json_lines.append(line_str)
+                        continue
+
+                    if not isinstance(payload, Mapping):
+                        continue
+
+                    event_kind = payload.get("event")
+                    top_conv_id = payload.get("conversation_id")
+                    if isinstance(top_conv_id, str) and top_conv_id:
+                        session_id = top_conv_id
+                        self._session_ids[agent.name] = session_id
+
+                    if event_kind == "init":
+                        init_obj = payload.get("init")
+                        if isinstance(init_obj, Mapping):
+                            init_model = init_obj.get("model")
+                            if isinstance(init_model, str) and init_model:
+                                resolved_model = init_model
+
+                    elif event_kind == "step_update":
+                        step = payload.get("step_update")
+                        if not isinstance(step, Mapping):
+                            continue
+                        step_conv_id = step.get("conversation_id")
+                        if isinstance(step_conv_id, str) and step_conv_id:
+                            session_id = step_conv_id
+                            self._session_ids[agent.name] = session_id
+
+                        step_type = step.get("step_type")
+                        state = step.get("state")
+                        step_idx_raw = step.get("step_index")
+                        step_idx = step_idx_raw if isinstance(step_idx_raw, int) else -1
+
+                        step_usage = _parse_usage_dict(step.get("usage"))
+                        if step_usage is not None and state == "DONE":
+                            running_usage = running_usage.add(step_usage)
+
+                        thinking = step.get("thinking_delta") or step.get("thinking")
+                        if isinstance(thinking, str) and thinking:
+                            if not in_model_turn:
+                                turn_count += 1
+                                in_model_turn = True
+                                self._safe_emit(
+                                    event_callback,
+                                    "agent_turn_start",
+                                    {"turn": turn_count, "session_id": session_id},
+                                )
+                            self._safe_emit(
+                                event_callback,
+                                "agent_reasoning",
+                                {"content": thinking},
+                            )
+
+                        if step_type == "agent_response":
+                            delta = step.get("text_delta") or step.get("text") or ""
+                            if isinstance(delta, str) and delta:
+                                if not in_model_turn:
+                                    turn_count += 1
+                                    in_model_turn = True
+                                    self._safe_emit(
+                                        event_callback,
+                                        "agent_turn_start",
+                                        {"turn": turn_count, "session_id": session_id},
+                                    )
+                                all_text_parts.append(delta)
+                                step_text_parts.append(delta)
+                                self._safe_emit(
+                                    event_callback,
+                                    "agent_message",
+                                    {"content": delta},
+                                )
+                            elif state == "DONE" and not in_model_turn and step_usage is not None:
+                                # Tool-planning response step with thinking/tool call and no prose.
+                                turn_count += 1
+                                in_model_turn = True
+                                self._safe_emit(
+                                    event_callback,
+                                    "agent_turn_start",
+                                    {"turn": turn_count, "session_id": session_id},
+                                )
+
+                        elif step_type == "tool" or isinstance(step.get("tool_info"), Mapping):
+                            tool_info = step.get("tool_info")
+                            info_map = tool_info if isinstance(tool_info, Mapping) else {}
+                            tool_name = str(
+                                step.get("tool_name") or info_map.get("name") or "unknown"
+                            )
+                            params = info_map.get("parameters")
+
+                            if state == "ACTIVE":
+                                if not in_model_turn:
+                                    turn_count += 1
+                                    in_model_turn = True
+                                    self._safe_emit(
+                                        event_callback,
+                                        "agent_turn_start",
+                                        {"turn": turn_count, "session_id": session_id},
+                                    )
+                                started_tool_steps.add(step_idx)
+                                self._safe_emit(
+                                    event_callback,
+                                    "agent_tool_start",
+                                    {
+                                        "tool_name": tool_name,
+                                        "arguments": format_tool_arguments(params),
+                                    },
+                                )
+                            elif state in ("DONE", "ERROR"):
+                                if step_idx not in started_tool_steps:
+                                    if not in_model_turn:
+                                        turn_count += 1
+                                        in_model_turn = True
+                                        self._safe_emit(
+                                            event_callback,
+                                            "agent_turn_start",
+                                            {"turn": turn_count, "session_id": session_id},
+                                        )
+                                    self._safe_emit(
+                                        event_callback,
+                                        "agent_tool_start",
+                                        {
+                                            "tool_name": tool_name,
+                                            "arguments": format_tool_arguments(params),
+                                        },
+                                    )
+                                else:
+                                    started_tool_steps.discard(step_idx)
+
+                                raw_result = (
+                                    step.get("error_message")
+                                    or info_map.get("error")
+                                    or info_map.get("output")
+                                )
+                                self._safe_emit(
+                                    event_callback,
+                                    "agent_tool_complete",
+                                    {
+                                        "tool_name": tool_name,
+                                        "result": extract_tool_result_text(raw_result),
+                                    },
+                                )
+                                in_model_turn = False
+                                step_text_parts = []
+                                self._safe_emit(
+                                    event_callback,
+                                    "agent_turn_start",
+                                    {"turn": "awaiting_model", "session_id": session_id},
+                                )
+
+                    elif event_kind == "result":
+                        seen_result = True
+                        res = payload.get("result")
+                        if not isinstance(res, Mapping):
+                            continue
+                        res_conv_id = res.get("conversation_id")
+                        if isinstance(res_conv_id, str) and res_conv_id:
+                            session_id = res_conv_id
+                            self._session_ids[agent.name] = session_id
+
+                        if res.get("structured_output") is not None:
+                            structured_output = res.get("structured_output")
+                        if isinstance(res.get("response"), str):
+                            result_response = res["response"]
+
+                        parsed_res_usage = _parse_usage_dict(res.get("usage"))
+                        if parsed_res_usage is not None:
+                            result_usage = parsed_res_usage
+
+                        status = str(res.get("status") or "")
+                        finished_reason = str(res.get("finished_reason") or "")
+                        if finished_reason == "interrupted":
+                            interrupted = True
+                        elif status == "ERROR" or finished_reason == "error":
+                            err_detail = str(
+                                res.get("error")
+                                or res.get("error_message")
+                                or res.get("response")
+                                or "unknown error"
+                            ).strip()
+                            await self._terminate_process(proc)
+                            raise ProviderError(
+                                f"Antigravity CLI failed for agent '{agent.name}': {err_detail}",
+                                suggestion=_classify_cli_error_suggestion(err_detail),
+                                is_retryable=_is_retryable_message(err_detail),
+                            )
+
+                    elif event_kind == "error":
+                        err_obj = payload.get("error")
+                        if isinstance(err_obj, Mapping):
+                            err_detail = str(
+                                err_obj.get("message") or err_obj.get("short_error") or err_obj
+                            )
+                        else:
+                            err_detail = str(err_obj or payload)
+                        await self._terminate_process(proc)
+                        raise ProviderError(
+                            f"Antigravity CLI error for agent '{agent.name}': {err_detail}",
+                            suggestion=_classify_cli_error_suggestion(err_detail),
+                            is_retryable=_is_retryable_message(err_detail),
+                        )
+
+                    if interrupt_signal is not None and interrupt_signal.is_set():
+                        await self._terminate_process(proc)
+                        interrupted = True
+                        break
+
+                stderr_bytes = b""
+                if proc.stderr is not None and not interrupted:
+                    with suppress(Exception):
+                        stderr_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
+
+                if not interrupted:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    if proc.returncode not in (0, None) and not seen_result:
+                        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+                        combined_parts = [
+                            ln
+                            for ln in (*stderr_text.splitlines(), *non_json_lines)
+                            if ln.strip() and not ln.startswith("yp_bind_client_create_v3:")
+                        ]
+                        combined = "\n".join(combined_parts).strip() or stderr_text
+                        detail = (
+                            combined[-_STDERR_PREVIEW_LIMIT:]
+                            if combined
+                            else f"agy exited with status {proc.returncode}"
+                        )
+                        raise ProviderError(
+                            f"Antigravity CLI exited with code {proc.returncode} for agent "
+                            f"'{agent.name}': {detail}",
+                            suggestion=_classify_cli_error_suggestion(detail),
+                            is_retryable=_is_retryable_message(detail),
+                        )
+
+            except asyncio.CancelledError:
+                await self._terminate_process(proc)
+                raise
+            finally:
+                if proc.returncode is None:
+                    await self._terminate_process(proc)
+        finally:
+            if temp_ctx is not None:
+                temp_ctx.cleanup()
+
+        if step_text_parts:
+            final_text = "".join(step_text_parts)
+        elif result_response is not None:
+            final_text = result_response
+        else:
+            final_text = "".join(all_text_parts)
+
+        effective_usage = result_usage if result_usage is not None else running_usage
         return _TurnOutcome(
             final_text=final_text,
-            structured_output=structured,
+            structured_output=None if interrupted else structured_output,
             interrupted=interrupted,
             turn_count=turn_count,
-            usage=getattr(response, "usage", None),
+            session_id=session_id,
+            resolved_model=resolved_model,
+            usage=effective_usage,
         )
 
     async def _resolve_content(
         self,
         outcome: _TurnOutcome,
-        sdk_agent: Any,
-        agent: AgentDef,
         *,
+        cli_path: str,
+        agent: AgentDef,
+        model_name: str,
+        effort: str | None,
+        json_schema: dict[str, Any] | None,
         prompt_schema: dict[str, Any] | None,
-        session_id: str | None,
+        disable_tools: bool,
         max_session_seconds: float | None,
         deadline: float | None,
         event_callback: EventCallback | None,
-    ) -> tuple[dict[str, Any], str]:
-        """Parse and validate the final output, running in-session recovery on failure."""
+    ) -> tuple[dict[str, Any], str, _UsageSnapshot, str | None]:
+        """Validate structured output, running in-session recovery turns on failure."""
         raw = outcome.final_text
+        total_usage = outcome.usage
+        session_id = outcome.session_id
+
         if not agent.output:
-            return {"response": raw}, raw
+            return {"response": raw}, raw, total_usage, session_id
 
         attempt = 0
         current_raw = raw
@@ -931,17 +1087,15 @@ class AntigravityProvider(AgentProvider):
         while attempt <= _MAX_PARSE_RECOVERY_ATTEMPTS:
             try:
                 if current_structured is not None:
-                    if isinstance(current_structured, BaseModel):
-                        parsed: Any = current_structured.model_dump()
-                    elif isinstance(current_structured, str):
-                        parsed = parse_json_output(current_structured)
+                    if isinstance(current_structured, str):
+                        parsed: Any = parse_json_output(current_structured)
                     else:
                         parsed = current_structured
                 else:
                     parsed = parse_json_output(current_raw)
                 normalized = normalize_agent_output(parsed, agent.output)
                 validate_output(normalized, agent.output)
-                return normalized, current_raw
+                return normalized, current_raw, total_usage, session_id
             except ValidationError as exc:
                 last_error = exc
                 is_schema_failure = not isinstance(
@@ -952,7 +1106,7 @@ class AntigravityProvider(AgentProvider):
                 is_schema_failure = False
 
             if outcome.interrupted:
-                return {"response": current_raw}, current_raw
+                return {"response": current_raw}, current_raw, total_usage, session_id
 
             attempt += 1
             if attempt > _MAX_PARSE_RECOVERY_ATTEMPTS:
@@ -971,17 +1125,24 @@ class AntigravityProvider(AgentProvider):
                 prompt_schema or {},
                 is_schema_failure=is_schema_failure,
             )
-            retry_outcome = await self._run_turn(
-                sdk_agent,
+            retry_outcome = await self._run_cli_turn(
+                cli_path,
                 recovery_prompt,
-                agent_name=agent.name,
-                session_id=session_id,
+                agent=agent,
+                model_name=model_name,
+                effort=effort,
+                json_schema=json_schema,
+                conversation_id=session_id,
+                disable_tools=disable_tools,
                 max_session_seconds=max_session_seconds,
                 deadline=deadline,
                 interrupt_signal=None,
                 event_callback=event_callback,
                 starting_turn_count=turn_count,
             )
+            total_usage = total_usage.add(retry_outcome.usage)
+            if retry_outcome.session_id is not None:
+                session_id = retry_outcome.session_id
             if retry_outcome.interrupted:
                 raise ProviderError(
                     f"Agent '{agent.name}' parse recovery was interrupted before completion."
@@ -999,46 +1160,6 @@ class AntigravityProvider(AgentProvider):
             suggestion="Simplify the output schema, or check the model's instructions.",
         )
 
-    @staticmethod
-    def _extract_usage(
-        sdk_agent: Any,
-        baseline: _UsageSnapshot | None = None,
-        turn_usage: Any = None,
-    ) -> _UsageSnapshot:
-        """Read token usage from ``sdk_agent.conversation.total_usage`` or ``response.usage``.
-
-        When resuming an existing conversation, ``baseline`` holds the
-        pre-turn cumulative counters so only tokens spent during *this*
-        ``execute()`` call are reported on ``AgentOutput``.
-        """
-        conversation = getattr(sdk_agent, "conversation", None)
-        total_usage = getattr(conversation, "total_usage", None)
-        snap = _read_usage_object(total_usage)
-        if snap is None:
-            return _read_usage_object(turn_usage) or _UsageSnapshot()
-        if baseline is None:
-            return snap
-
-        def _delta(curr: int | None, prev: int | None) -> int | None:
-            if curr is None:
-                return None
-            if prev is None:
-                return curr
-            return max(0, curr - prev)
-
-        inp = _delta(snap.input_tokens, baseline.input_tokens)
-        out = _delta(snap.output_tokens, baseline.output_tokens)
-        tot = _delta(snap.tokens_used, baseline.tokens_used)
-        if tot is None and inp is not None and out is not None:
-            tot = inp + out
-        cached = _delta(snap.cache_read_tokens, baseline.cache_read_tokens)
-        return _UsageSnapshot(
-            input_tokens=inp,
-            output_tokens=out,
-            tokens_used=tot,
-            cache_read_tokens=cached,
-        )
-
     async def execute(
         self,
         agent: AgentDef,
@@ -1048,7 +1169,7 @@ class AntigravityProvider(AgentProvider):
         interrupt_signal: asyncio.Event | None = None,
         event_callback: EventCallback | None = None,
     ) -> AgentOutput:
-        """Execute an agent via the Google Antigravity SDK.
+        """Execute an agent via the local ``agy`` CLI.
 
         Args:
             agent: Agent definition from workflow configuration.
@@ -1062,33 +1183,38 @@ class AntigravityProvider(AgentProvider):
             Normalized :class:`AgentOutput`.
 
         Raises:
-            ProviderError: On SDK/runtime errors, timeouts, or unsupported tool lists.
+            ProviderError: On CLI errors, missing binary, timeouts, or unsupported tools.
             ValidationError: On invalid reasoning effort or schema mismatch after recovery.
         """
-        # Validate configuration before spawning the localharness process (or
-        # requiring Agent to be bound when tests exercise preflight checks).
-        thinking_level = self._resolve_effort(agent)
+        effort = self._resolve_effort(agent)
+        disable_tools = self._resolve_disable_tools(tools, agent)
+
+        json_schema: dict[str, Any] | None = None
         prompt_schema: dict[str, Any] | None = None
-        full_prompt = rendered_prompt
         if agent.output:
+            json_schema = self._build_json_schema(agent.output)
             prompt_schema = self._build_prompt_schema(agent.output)
-            schema_desc = json.dumps(prompt_schema, indent=2)
-            full_prompt = (
-                f"{rendered_prompt}\n\n"
-                "**IMPORTANT: You MUST respond with a JSON object matching this schema:**\n"
-                f"```json\n{schema_desc}\n```\n"
-                "Return ONLY the JSON object, no other text."
-            )
 
-        if CapabilitiesConfig is None:
-            raise ProviderError("Google Antigravity SDK is not available")
-        capabilities, policies, mcp_servers = self._resolve_tool_config(tools, agent)
-
-        if Agent is None or LocalAgentConfig is None:
-            raise ProviderError("Google Antigravity SDK is not available")
-
+        cli_path = self._require_cli_path()
         model_name = agent.model or self._default_model
-        model_spec = self._build_model_spec(model_name, thinking_level)
+        resume_session_id = self._resume_session_ids.pop(agent.name, None)
+
+        full_prompt = rendered_prompt
+        # When ``disable_tools`` creates a fresh ``conductor-notools`` agent,
+        # ``agent.system_prompt`` is placed in that agent's Markdown body. In
+        # all other cases (tool-enabled runs or resumed conversations), prepend
+        # system instructions so they are never silently dropped.
+        if agent.system_prompt and (not disable_tools or resume_session_id is not None):
+            full_prompt = (
+                f"<system_instructions>\n{agent.system_prompt}\n</system_instructions>\n\n"
+                f"{full_prompt}"
+            )
+        if json_schema is not None:
+            full_prompt = (
+                f"{full_prompt}\n\n"
+                "Populate every field of the structured output with the complete "
+                "requested content directly (not a summary of what you did)."
+            )
 
         max_session_seconds = (
             agent.max_session_seconds
@@ -1096,76 +1222,39 @@ class AntigravityProvider(AgentProvider):
             else self._max_session_seconds
         )
         loop = asyncio.get_running_loop()
-        deadline = (
-            loop.time() + max_session_seconds
-            if max_session_seconds is not None
-            else None
-        )
+        deadline = loop.time() + max_session_seconds if max_session_seconds is not None else None
 
-        save_dir = self._resolve_save_dir()
-        resume_session_id = self._resume_session_ids.pop(agent.name, None)
-        config = self._build_local_config(
-            agent,
-            model_spec,
-            capabilities=capabilities,
-            policies=policies,
-            mcp_servers=mcp_servers,
-            save_dir=save_dir,
-            resume_session_id=resume_session_id,
-        )
+        if resume_session_id is not None:
+            self._session_ids[agent.name] = resume_session_id
 
-        session_id: str | None = resume_session_id
         try:
-            async with Agent(config) as sdk_agent:
-                discovered_id = _extract_conversation_id(sdk_agent)
-                if discovered_id is not None:
-                    session_id = discovered_id
-                if session_id is not None:
-                    self._session_ids[agent.name] = session_id
-
-                # Snapshot prior usage when resuming so AgentOutput reports
-                # this execution's delta rather than cumulative history.
-                baseline_usage = (
-                    _read_usage_object(
-                        getattr(getattr(sdk_agent, "conversation", None), "total_usage", None)
-                    )
-                    if resume_session_id is not None
-                    else None
-                )
-
-                outcome = await self._run_turn(
-                    sdk_agent,
-                    full_prompt,
-                    agent_name=agent.name,
-                    session_id=session_id,
-                    max_session_seconds=max_session_seconds,
-                    deadline=deadline,
-                    interrupt_signal=interrupt_signal,
-                    event_callback=event_callback,
-                )
-
-                # Re-check conversation_id in case the SDK mints it lazily on first chat().
-                post_turn_id = _extract_conversation_id(sdk_agent)
-                if post_turn_id is not None:
-                    session_id = post_turn_id
-                    self._session_ids[agent.name] = session_id
-
-                content, final_raw = await self._resolve_content(
-                    outcome,
-                    sdk_agent,
-                    agent,
-                    prompt_schema=prompt_schema,
-                    session_id=session_id,
-                    max_session_seconds=max_session_seconds,
-                    deadline=deadline,
-                    event_callback=event_callback,
-                )
-                usage = self._extract_usage(
-                    sdk_agent,
-                    baseline=baseline_usage,
-                    turn_usage=outcome.usage,
-                )
-
+            outcome = await self._run_cli_turn(
+                cli_path,
+                full_prompt,
+                agent=agent,
+                model_name=model_name,
+                effort=effort,
+                json_schema=json_schema,
+                conversation_id=resume_session_id,
+                disable_tools=disable_tools,
+                max_session_seconds=max_session_seconds,
+                deadline=deadline,
+                interrupt_signal=interrupt_signal,
+                event_callback=event_callback,
+            )
+            content, final_raw, usage, session_id = await self._resolve_content(
+                outcome,
+                cli_path=cli_path,
+                agent=agent,
+                model_name=model_name,
+                effort=effort,
+                json_schema=json_schema,
+                prompt_schema=prompt_schema,
+                disable_tools=disable_tools,
+                max_session_seconds=max_session_seconds,
+                deadline=deadline,
+                event_callback=event_callback,
+            )
         except (ProviderError, ValidationError):
             raise
         except asyncio.CancelledError:
@@ -1173,11 +1262,8 @@ class AntigravityProvider(AgentProvider):
         except Exception as exc:
             raise ProviderError(
                 f"Antigravity execution failed for agent '{agent.name}': {exc}",
-                suggestion=(
-                    "Check Gemini / Vertex AI credentials, model availability, "
-                    "and that the Antigravity runtime binary is healthy."
-                ),
-                is_retryable=_is_retryable_exception(exc),
+                suggestion=_classify_cli_error_suggestion(str(exc)),
+                is_retryable=_is_retryable_message(str(exc)),
             ) from exc
 
         return AgentOutput(
@@ -1187,29 +1273,7 @@ class AntigravityProvider(AgentProvider):
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
             cache_read_tokens=usage.cache_read_tokens,
-            model=model_name,
+            model=outcome.resolved_model or model_name,
             partial=outcome.interrupted,
             session_id=session_id,
         )
-
-
-def _is_retryable_exception(exc: Exception) -> bool:
-    """Classify transient network / rate-limit / 5xx SDK errors as retryable."""
-    if isinstance(exc, (TimeoutError, ConnectionError)):
-        return True
-    msg = str(exc).lower()
-    retryable_markers = (
-        "429",
-        "rate limit",
-        "resource_exhausted",
-        "quota",
-        "500",
-        "502",
-        "503",
-        "504",
-        "unavailable",
-        "deadline exceeded",
-        "connection reset",
-        "temporarily unavailable",
-    )
-    return any(marker in msg for marker in retryable_markers)

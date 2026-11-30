@@ -1,225 +1,225 @@
-"""Unit tests for the AntigravityProvider implementation.
+"""Unit tests for the AntigravityProvider CLI implementation.
 
-``google-antigravity`` is an optional extra, so every test here exercises the
-provider against lightweight SDK doubles rather than skipping when the wheel is
-absent — matching :mod:`tests.test_providers.test_codex`.
+Exercises ``AntigravityProvider`` against lightweight ``asyncio`` subprocess
+doubles emitting the exact NDJSON ``stream-json`` wire protocol produced by
+``agy --output-format stream-json``, so the suite runs offline without needing
+``agy`` installed in CI.
 """
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+import json
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel
 
-from conductor.config.schema import AgentDef, MCPServerDef, OutputField, ReasoningConfig
+from conductor.config.schema import AgentDef, OutputField, ReasoningConfig
 from conductor.exceptions import ProviderError, ValidationError
 from conductor.executor.agent import AgentExecutor
 from conductor.providers import antigravity as agy_mod
-from conductor.providers.antigravity import AntigravityProvider
+from conductor.providers.antigravity import AntigravityProvider, find_agy_cli
 
 
-@dataclass
-class Thought:
-    text: str
-    signature: str | None = None
-
-
-@dataclass
-class Text:
-    text: str
-
-
-@dataclass
-class ToolCall:
-    name: str
-    args: dict[str, Any] = field(default_factory=dict)
-    id: str | None = None
-    server_name: str | None = None
-
-
-@dataclass
-class ToolResult:
-    name: str = ""
-    result: Any = None
-    error: str | None = None
-    id: str | None = None
-
-
-@dataclass
-class McpStdioServer:
-    name: str
-    command: str
-    args: list[str] = field(default_factory=list)
-    env: dict[str, str] | None = None
-
-
-@dataclass
-class McpStreamableHttpServer:
-    name: str
-    url: str
-    headers: dict[str, str] | None = None
-
-
-@dataclass
-class GeminiModelOptions:
-    thinking_level: str
-
-
-@dataclass
-class ModelTarget:
-    name: str
-    options: GeminiModelOptions
-
-
-@dataclass
-class CapabilitiesConfig:
-    enabled_tools: list[Any] | None = None
-
-
-@dataclass
-class LocalAgentConfig:
-    model: Any = None
-    capabilities: Any = None
-    save_dir: str | None = None
-    system_instructions: str | None = None
-    workspaces: list[str] | None = None
-    policies: list[Any] | None = None
-    mcp_servers: list[Any] | None = None
-    skills_paths: list[str] | None = None
-    conversation_id: str | None = None
-    vertex: bool | None = None
-    api_key: str | None = None
-    project: str | None = None
-    location: str | None = None
-
-
-@dataclass
-class _UsageMetadata:
-    prompt_tokens: int = 120
-    completion_tokens: int = 30
-    total_tokens: int = 150
-    cached_content_token_count: int = 20
-
-
-class _FakePolicyNamespace:
-    @staticmethod
-    def allow_all() -> str:
-        return "policy:allow_all"
-
-
-class _FakeTypesNamespace:
-    Thought = Thought
-    Text = Text
-    ToolCall = ToolCall
-    ToolResult = ToolResult
-    McpStdioServer = McpStdioServer
-    McpStreamableHttpServer = McpStreamableHttpServer
-
-
-class _ChatResponse:
-    """Fake ``ChatResponse`` streaming semantic chunks."""
+class _FakeStdout:
+    """Async line reader yielding pre-baked NDJSON events."""
 
     def __init__(
         self,
-        items: list[Any],
+        lines: list[dict[str, Any] | str],
         *,
-        structured: Any = None,
-        usage: Any = None,
-        delay_per_chunk: float = 0.0,
-        interrupt_after_first: asyncio.Event | None = None,
+        delay_per_line: float = 0.0,
+        interrupt_after_line: tuple[int, asyncio.Event] | None = None,
     ) -> None:
-        self._items = list(items)
-        self._structured = structured
-        self.usage = usage
-        self._delay = delay_per_chunk
-        self._interrupt_after_first = interrupt_after_first
-        self.cancelled = False
+        self._lines: list[bytes] = [
+            (item if isinstance(item, str) else json.dumps(item)).encode("utf-8") + b"\n"
+            for item in lines
+        ]
+        self._idx = 0
+        self._delay = delay_per_line
+        self._interrupt_after = interrupt_after_line
 
-    @property
-    def chunks(self):
-        async def _gen():
-            for idx, item in enumerate(self._items):
-                if self._delay:
-                    await asyncio.sleep(self._delay)
-                if idx == 0 and self._interrupt_after_first is not None:
-                    self._interrupt_after_first.set()
-                yield item
-
-        return _gen()
-
-    async def structured_output(self) -> Any:
-        return self._structured
-
-    async def cancel(self) -> None:
-        self.cancelled = True
+    async def readline(self) -> bytes:
+        if self._delay:
+            await asyncio.sleep(self._delay)
+        if self._idx >= len(self._lines):
+            return b""
+        line = self._lines[self._idx]
+        if self._interrupt_after is not None and self._idx == self._interrupt_after[0]:
+            self._interrupt_after[1].set()
+        self._idx += 1
+        return line
 
 
-class _AgentRecorder:
-    """Factory/recorder standing in for ``google.antigravity.Agent``."""
+class _FakeStderr:
+    def __init__(self, text: str = "") -> None:
+        self._data = text.encode("utf-8")
 
-    def __init__(
-        self,
-        turns: list[_ChatResponse | Exception],
-        *,
-        conversation_id: str = "conv_001",
-        initial_usage: _UsageMetadata | None = None,
-        post_turn_usage: _UsageMetadata | None = None,
-    ) -> None:
-        self._turns = list(turns)
-        self.conversation_id = conversation_id
-        self.configs: list[LocalAgentConfig] = []
-        self.prompts: list[str] = []
-        self.responses: list[_ChatResponse] = []
-        self._initial_usage = initial_usage
-        self._post_turn_usage = post_turn_usage or _UsageMetadata()
-        self.conversation = SimpleNamespace(
-            id=conversation_id,
-            total_usage=initial_usage,
-        )
+    async def read(self) -> bytes:
+        return self._data
 
-    def __call__(self, config: LocalAgentConfig) -> _AgentRecorder:
-        self.configs.append(config)
-        if config.conversation_id:
-            self.conversation_id = config.conversation_id
-            self.conversation.id = config.conversation_id
-        return self
 
-    async def __aenter__(self) -> _AgentRecorder:
-        return self
+class _FakeStdin:
+    def __init__(self) -> None:
+        self.buffer = bytearray()
+        self.closed = False
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def write(self, data: bytes) -> None:
+        self.buffer.extend(data)
+
+    async def drain(self) -> None:
         return None
 
-    async def chat(self, prompt: str) -> _ChatResponse:
-        self.prompts.append(prompt)
-        nxt = self._turns.pop(0)
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeProcess:
+    """Minimal ``asyncio.subprocess.Process`` double."""
+
+    def __init__(
+        self,
+        events: list[dict[str, Any] | str],
+        *,
+        returncode: int = 0,
+        stderr: str = "",
+        delay_per_line: float = 0.0,
+        interrupt_after_line: tuple[int, asyncio.Event] | None = None,
+    ) -> None:
+        self.stdout = _FakeStdout(
+            events,
+            delay_per_line=delay_per_line,
+            interrupt_after_line=interrupt_after_line,
+        )
+        self.stderr = _FakeStderr(stderr)
+        self.stdin = _FakeStdin()
+        self._exit_code = returncode
+        self.returncode: int | None = None
+        self.signals: list[int] = []
+        self.terminated = False
+        self.killed = False
+
+    def send_signal(self, sig: int) -> None:
+        self.signals.append(sig)
+        self.terminated = True
+        self.returncode = -sig
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.returncode = -15
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    async def wait(self) -> int:
+        if self.returncode is None:
+            self.returncode = self._exit_code
+        return self.returncode
+
+
+class _SubprocessRecorder:
+    """Captures ``create_subprocess_exec`` calls and snapshots any ``--add-dir`` files."""
+
+    def __init__(self, processes: list[_FakeProcess | Exception]) -> None:
+        self._processes = list(processes)
+        self.calls: list[dict[str, Any]] = []
+        self.spawned: list[_FakeProcess] = []
+
+    async def __call__(self, *cmd: str, **kwargs: Any) -> _FakeProcess:
+        notools_md: str | None = None
+        for arg in cmd:
+            if arg.startswith("--add-dir="):
+                agent_file = (
+                    Path(arg.removeprefix("--add-dir="))
+                    / ".agents"
+                    / "agents"
+                    / "conductor-notools.md"
+                )
+                if agent_file.is_file():
+                    notools_md = agent_file.read_text(encoding="utf-8")
+
+        self.calls.append(
+            {
+                "cmd": list(cmd),
+                "cwd": kwargs.get("cwd"),
+                "limit": kwargs.get("limit"),
+                "notools_md": notools_md,
+            }
+        )
+        nxt = self._processes.pop(0)
         if isinstance(nxt, Exception):
             raise nxt
-        self.conversation.total_usage = self._post_turn_usage
-        self.responses.append(nxt)
+        self.spawned.append(nxt)
         return nxt
 
 
+def _std_events(
+    text: str = "done",
+    *,
+    conv_id: str = "conv_001",
+    model: str = "gemini-3.8-flash",
+    structured_output: Any = None,
+    input_tokens: int = 120,
+    output_tokens: int = 30,
+    cache_read_tokens: int = 20,
+) -> list[dict[str, Any]]:
+    total = input_tokens + output_tokens
+    usage = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "thinking_tokens": 10,
+        "cache_read_tokens": cache_read_tokens,
+        "total_tokens": total,
+    }
+    res_payload: dict[str, Any] = {
+        "conversation_id": conv_id,
+        "status": "SUCCESS",
+        "response": text,
+        "num_turns": 1,
+        "usage": usage,
+    }
+    if structured_output is not None:
+        res_payload["structured_output"] = structured_output
+    return [
+        {
+            "event": "init",
+            "conversation_id": conv_id,
+            "init": {"model": model, "cwd": "/tmp", "permission_mode": "always-proceed"},
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": conv_id,
+                "step_index": 0,
+                "state": "DONE",
+                "step_type": "user_input",
+            },
+        },
+        {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": conv_id,
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "text_delta": text,
+                "usage": usage,
+            },
+        },
+        {"event": "result", "result": res_payload},
+    ]
+
+
 @pytest.fixture
-def sdk_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Patch Antigravity SDK symbols and session save_dir."""
-    monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_SAVE_DIR", str(tmp_path / "sessions"))
-    with (
-        patch.object(agy_mod, "ANTIGRAVITY_SDK_AVAILABLE", True),
-        patch.object(agy_mod, "CapabilitiesConfig", CapabilitiesConfig),
-        patch.object(agy_mod, "LocalAgentConfig", LocalAgentConfig),
-        patch.object(agy_mod, "ModelTarget", ModelTarget),
-        patch.object(agy_mod, "GeminiModelOptions", GeminiModelOptions),
-        patch.object(agy_mod, "agy_types", _FakeTypesNamespace),
-        patch.object(agy_mod, "agy_policy", _FakePolicyNamespace),
-    ):
-        yield
+def cli_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Provide a dummy ``agy`` binary via ``ANTIGRAVITY_CLI_PATH``."""
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setenv("ANTIGRAVITY_CLI_PATH", str(fake_agy))
+    return fake_agy
 
 
 def _agent(**kwargs: Any) -> AgentDef:
@@ -228,72 +228,74 @@ def _agent(**kwargs: Any) -> AgentDef:
     return AgentDef(**base)
 
 
-class TestAvailabilityAndValidation:
-    def test_missing_sdk_raises_with_install_suggestion(self) -> None:
-        with (
-            patch.object(agy_mod, "ANTIGRAVITY_SDK_AVAILABLE", False),
-            pytest.raises(ProviderError) as exc_info,
-        ):
-            AntigravityProvider()
-        assert "google-antigravity" in str(exc_info.value)
-        assert exc_info.value.suggestion is not None
-        assert "google-antigravity" in exc_info.value.suggestion
-
-    async def test_validate_connection_false_when_sdk_unavailable(self) -> None:
-        provider = object.__new__(AntigravityProvider)
-        with patch.object(agy_mod, "ANTIGRAVITY_SDK_AVAILABLE", False):
-            assert await provider.validate_connection() is False
-
-    async def test_validate_connection_honors_harness_env_var(
-        self, sdk_stub: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+class TestCliDiscoveryAndValidation:
+    async def test_validate_connection_honors_cli_env_var(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        harness = tmp_path / "localharness"
-        harness.write_text("#!/bin/sh\n")
+        binary = tmp_path / "agy"
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
         provider = AntigravityProvider()
 
-        monkeypatch.setenv("ANTIGRAVITY_HARNESS_PATH", str(harness))
+        monkeypatch.setenv("ANTIGRAVITY_CLI_PATH", str(binary))
         assert await provider.validate_connection() is True
 
-        monkeypatch.setenv("ANTIGRAVITY_HARNESS_PATH", str(tmp_path / "missing"))
+        monkeypatch.setenv("ANTIGRAVITY_CLI_PATH", str(tmp_path / "missing-agy"))
         assert await provider.validate_connection() is False
 
-    async def test_validate_connection_falls_back_to_path_lookup(
-        self, sdk_stub: None, monkeypatch: pytest.MonkeyPatch
+    async def test_validate_connection_uses_which_and_home_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.delenv("ANTIGRAVITY_HARNESS_PATH", raising=False)
+        monkeypatch.delenv("ANTIGRAVITY_CLI_PATH", raising=False)
         provider = AntigravityProvider()
 
-        with patch(
-            "shutil.which",
-            side_effect=lambda name: "/usr/bin/agy" if name == "agy" else None,
-        ):
+        with patch("shutil.which", return_value="/usr/local/bin/agy"):
             assert await provider.validate_connection() is True
 
-        with patch("shutil.which", return_value=None):
+        local_agy = tmp_path / ".local" / "bin" / "agy"
+        local_agy.parent.mkdir(parents=True)
+        local_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+        with (
+            patch("shutil.which", return_value=None),
+            patch("pathlib.Path.home", return_value=tmp_path),
+        ):
+            assert find_agy_cli() == str(local_agy)
+            assert await provider.validate_connection() is True
+
+        empty_home = tmp_path / "empty-home"
+        empty_home.mkdir()
+        with (
+            patch("shutil.which", return_value=None),
+            patch("pathlib.Path.home", return_value=empty_home),
+            patch.object(Path, "is_file", return_value=False),
+        ):
             assert await provider.validate_connection() is False
+
+    async def test_execute_raises_clear_error_when_cli_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ANTIGRAVITY_CLI_PATH", "/nonexistent/agy")
+        provider = AntigravityProvider()
+        with pytest.raises(ProviderError, match="Antigravity CLI \\('agy'\\) not found") as exc:
+            await provider.execute(_agent(), {}, "Hello")
+        assert exc.value.suggestion is not None
+        assert "agy" in exc.value.suggestion
 
 
 class TestConfigurationAndCapabilities:
-    async def test_working_dir_skills_system_prompt_and_auth_forwarded(
-        self, sdk_stub: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_working_dir_system_prompt_and_usage_forwarded(
+        self, cli_stub: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         engine_dir = tmp_path / "engine"
         workspace_dir = tmp_path / "workspace"
-        skills_dir = tmp_path / "skills"
         engine_dir.mkdir()
         workspace_dir.mkdir()
-        skills_dir.mkdir()
         monkeypatch.chdir(engine_dir)
 
-        recorder = _AgentRecorder([_ChatResponse([Text("done")])])
-        with patch.object(agy_mod, "Agent", recorder):
-            provider = AntigravityProvider(
-                model="gemini-3.1-pro-preview",
-                skill_directories=[str(skills_dir)],
-                vertex=True,
-                project="demo-proj",
-                location="us-central1",
-            )
+        recorder = _SubprocessRecorder(
+            [_FakeProcess(_std_events("done", model="gemini-4-hydrogen"))]
+        )
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider(model="gemini-4-hydrogen")
             agent = _agent(
                 working_dir="{{ workflow.input.ws }}",
                 system_prompt="Focus on {{ workflow.input.focus }}.",
@@ -303,125 +305,180 @@ class TestConfigurationAndCapabilities:
                 {"workflow": {"input": {"ws": "../workspace", "focus": "correctness"}}},
             )
 
-        cfg = recorder.configs[0]
-        assert cfg.model == "gemini-3.1-pro-preview"
-        assert cfg.system_instructions == "Focus on correctness."
-        assert cfg.workspaces is not None and len(cfg.workspaces) == 1
-        assert Path(cfg.workspaces[0]).samefile(workspace_dir)
-        assert cfg.skills_paths == [str(skills_dir)]
-        assert cfg.vertex is True
-        assert cfg.project == "demo-proj"
-        assert cfg.location == "us-central1"
-        assert cfg.policies == ["policy:allow_all"]
+        call = recorder.calls[0]
+        cmd = call["cmd"]
+        assert cmd[0] == str(cli_stub)
+        assert "--output-format" in cmd
+        assert "stream-json" in cmd
+        assert "--disable-slash-commands" in cmd
+        assert "--model=gemini-4-hydrogen" in cmd
+        assert "--dangerously-skip-permissions" in cmd
+        print_arg = next(a for a in cmd if a.startswith("--print="))
+        assert "<system_instructions>\nFocus on correctness.\n</system_instructions>" in print_arg
+        assert Path(call["cwd"]).samefile(workspace_dir)
+
         assert output.content == {"response": "done"}
-        assert output.model == "gemini-3.1-pro-preview"
+        assert output.model == "gemini-4-hydrogen"
         assert output.input_tokens == 120
         assert output.output_tokens == 30
         assert output.tokens_used == 150
         assert output.cache_read_tokens == 20
         assert output.session_id == "conv_001"
 
-    @pytest.mark.parametrize(
-        ("effort", "expected_thinking"),
-        [
-            ("low", "low"),
-            ("medium", "medium"),
-            ("high", "high"),
-            ("xhigh", "extra_high"),
-        ],
-    )
-    async def test_reasoning_effort_maps_to_model_target(
-        self, sdk_stub: None, effort: str, expected_thinking: str
-    ) -> None:
-        recorder = _AgentRecorder([_ChatResponse([Text("ok")])])
-        with patch.object(agy_mod, "Agent", recorder):
+    @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+    async def test_reasoning_effort_maps_to_cli_flag(self, cli_stub: Path, effort: str) -> None:
+        recorder = _SubprocessRecorder([_FakeProcess(_std_events("ok"))])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
             provider = AntigravityProvider()
             agent = _agent(reasoning=ReasoningConfig(effort=effort))  # type: ignore[arg-type]
             await provider.execute(agent, {}, "prompt")
 
-        model_spec = recorder.configs[0].model
-        assert isinstance(model_spec, ModelTarget)
-        assert model_spec.name == "gemini-3.8-flash"
-        assert model_spec.options.thinking_level == expected_thinking
+        assert f"--effort={effort}" in recorder.calls[0]["cmd"]
 
-    async def test_mcp_servers_translated_from_dicts_and_models(
-        self, sdk_stub: None
+    async def test_invalid_reasoning_effort_raises_validation_error(self, cli_stub: Path) -> None:
+        provider = AntigravityProvider(default_reasoning_effort="ultra")  # type: ignore[arg-type]
+        with pytest.raises(ValidationError, match="does not recognise"):
+            await provider.execute(_agent(), {}, "prompt")
+
+    async def test_mcp_servers_rejected_in_provider_init(self) -> None:
+        with pytest.raises(ProviderError, match="does not support workflow MCP servers"):
+            AntigravityProvider(mcp_servers={"local_db": {"command": "python3"}})
+
+    async def test_empty_tools_writes_isolated_notools_agent_and_skips_bypass_flag(
+        self, cli_stub: Path
     ) -> None:
-        recorder = _AgentRecorder([_ChatResponse([Text("ok")])])
-        mcp_servers: dict[str, Any] = {
-            "local_db": {
-                "type": "stdio",
-                "command": "python3",
-                "args": ["-m", "db_mcp"],
-                "env": {"DB_ENV": "test"},
-            },
-            "remote_api": MCPServerDef(
-                type="http",
-                url="http://127.0.0.1:8080/mcp",
-                headers={"Authorization": "Bearer tok"},
-            ),
-        }
-        with patch.object(agy_mod, "Agent", recorder):
-            provider = AntigravityProvider(mcp_servers=mcp_servers)
-            await provider.execute(_agent(), {}, "prompt")
+        recorder = _SubprocessRecorder([_FakeProcess(_std_events("pure text"))])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider()
+            agent = _agent(tools=[], system_prompt="Be concise.")
+            await provider.execute(agent, {}, "prompt", tools=[])
 
-        built = recorder.configs[0].mcp_servers
-        assert built == [
-            McpStdioServer(
-                name="local_db",
-                command="python3",
-                args=["-m", "db_mcp"],
-                env={"DB_ENV": "test"},
-            ),
-            McpStreamableHttpServer(
-                name="remote_api",
-                url="http://127.0.0.1:8080/mcp",
-                headers={"Authorization": "Bearer tok"},
-            ),
-        ]
+        call = recorder.calls[0]
+        cmd = call["cmd"]
+        assert "--agent=conductor-notools" in cmd
+        assert any(a.startswith("--add-dir=") for a in cmd)
+        assert "--dangerously-skip-permissions" not in cmd
+        assert call["notools_md"] is not None
+        assert "tools: []" in call["notools_md"]
+        assert "inheritCustomizations: false" in call["notools_md"]
+        assert "Be concise." in call["notools_md"]
 
-    async def test_sse_mcp_server_refused_with_clear_error(self, sdk_stub: None) -> None:
-        provider = AntigravityProvider(
-            mcp_servers={"legacy": {"type": "sse", "url": "http://localhost:9000/sse"}}
+    async def test_empty_tools_with_output_schema_retains_finish_tool(self, cli_stub: Path) -> None:
+        recorder = _SubprocessRecorder(
+            [_FakeProcess(_std_events('{"ans": "ok"}', structured_output={"ans": "ok"}))]
         )
-        with pytest.raises(ProviderError, match="does not support"):
-            await provider.execute(_agent(), {}, "prompt")
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider()
+            agent = _agent(tools=[], output={"ans": OutputField(type="string")})
+            output = await provider.execute(agent, {}, "prompt", tools=[])
 
-    async def test_empty_tools_disables_all_tools_and_mcp(self, sdk_stub: None) -> None:
-        recorder = _AgentRecorder([_ChatResponse([Text("pure text")])])
-        with patch.object(agy_mod, "Agent", recorder):
-            provider = AntigravityProvider(
-                mcp_servers={"local_db": {"type": "stdio", "command": "python3"}}
-            )
-            await provider.execute(_agent(tools=[]), {}, "prompt", tools=[])
+        assert output.content == {"ans": "ok"}
+        assert recorder.calls[0]["notools_md"] is not None
+        assert "tools: [finish]" in recorder.calls[0]["notools_md"]
 
-        cfg = recorder.configs[0]
-        assert cfg.capabilities == CapabilitiesConfig(enabled_tools=[])
-        assert cfg.policies is None
-        assert cfg.mcp_servers is None
-
-    async def test_nonempty_tool_allowlist_refused(self, sdk_stub: None) -> None:
+    async def test_nonempty_tool_allowlist_refused(self, cli_stub: Path) -> None:
         provider = AntigravityProvider()
         with pytest.raises(ProviderError, match="does not support per-agent workflow tool"):
             await provider.execute(_agent(tools=["search"]), {}, "prompt", tools=["search"])
 
+    async def test_large_prompt_uses_stream_json_stdin(
+        self, cli_stub: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(agy_mod, "_MAX_ARG_PROMPT_BYTES", 32)
+        proc = _FakeProcess(_std_events("ok"))
+        recorder = _SubprocessRecorder([proc])
+
+        long_prompt = "Explain Antigravity subscription mode in detail please."
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider()
+            await provider.execute(_agent(), {}, long_prompt)
+
+        cmd = recorder.calls[0]["cmd"]
+        assert "--input-format" in cmd
+        assert not any(a.startswith("--print=") for a in cmd)
+        stdin_payload = json.loads(proc.stdin.buffer.decode("utf-8").strip())
+        assert stdin_payload == {
+            "type": "user",
+            "message": {"role": "user", "content": long_prompt},
+        }
+        assert proc.stdin.closed is True
+
 
 class TestStreamingEventsAndStructuredOutput:
     async def test_multi_step_tool_stream_emits_canonical_events_and_clean_json(
-        self, sdk_stub: None
+        self, cli_stub: Path
     ) -> None:
-        chunks = [
-            Thought("Need to inspect config.yaml first."),
-            Text("Checking configuration..."),
-            ToolCall(name="view_file", args={"path": "config.yaml"}, id="call_1"),
-            ToolResult(id="call_1", result="port: 8080"),
-            Thought("Found the port."),
-            Text('{"port": 8080}'),
+        stream_events: list[dict[str, Any] | str] = [
+            {
+                "event": "init",
+                "conversation_id": "conv_tools",
+                "init": {"model": "gemini-3.8-flash", "cwd": "/tmp"},
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv_tools",
+                    "step_index": 1,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "thinking": "Need to inspect config.yaml first.",
+                    "text_delta": "Checking configuration...",
+                },
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv_tools",
+                    "step_index": 2,
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                    "tool_info": {
+                        "name": "read_file",
+                        "parameters": {"Path": "config.yaml"},
+                    },
+                },
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv_tools",
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                    "tool_info": {
+                        "name": "read_file",
+                        "parameters": {"Path": "config.yaml"},
+                        "output": "port: 8080",
+                    },
+                },
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv_tools",
+                    "step_index": 3,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": '{"port": 8080}',
+                },
+            },
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv_tools",
+                    "status": "SUCCESS",
+                    "response": '{"port": 8080}',
+                    "structured_output": {"port": 8080},
+                    "usage": {"input_tokens": 200, "output_tokens": 40, "total_tokens": 240},
+                },
+            },
         ]
-        recorder = _AgentRecorder([_ChatResponse(chunks)])
+        recorder = _SubprocessRecorder([_FakeProcess(stream_events)])
         events: list[tuple[str, dict[str, Any]]] = []
 
-        with patch.object(agy_mod, "Agent", recorder):
+        with patch("asyncio.create_subprocess_exec", new=recorder):
             provider = AntigravityProvider()
             agent = _agent(output={"port": OutputField(type="number")})
             output = await provider.execute(
@@ -431,38 +488,52 @@ class TestStreamingEventsAndStructuredOutput:
                 event_callback=lambda etype, data: events.append((etype, data)),
             )
 
-        # Pre-tool chatter ("Checking configuration...") must not break final JSON parsing.
         assert output.content == {"port": 8080}
+        assert any(a.startswith("--json-schema=") for a in recorder.calls[0]["cmd"])
         assert [etype for etype, _ in events] == [
-            "agent_turn_start",  # awaiting_model before chat()
+            "agent_turn_start",  # awaiting_model before subprocess
             "agent_turn_start",  # turn 1 starts
             "agent_reasoning",
             "agent_message",
             "agent_tool_start",
             "agent_tool_complete",
-            "agent_turn_start",  # awaiting_model after tool result
+            "agent_turn_start",  # awaiting_model after tool completion
             "agent_turn_start",  # turn 2 starts
-            "agent_reasoning",
             "agent_message",
         ]
-        assert events[0][1] == {"turn": "awaiting_model", "session_id": "conv_001"}
-        assert events[1][1] == {"turn": 1, "session_id": "conv_001"}
-        assert events[4][1] == {"tool_name": "view_file", "arguments": '{"path": "config.yaml"}'}
-        assert events[5][1] == {"tool_name": "view_file", "result": "port: 8080"}
-        assert events[7][1] == {"turn": 2, "session_id": "conv_001"}
+        assert events[0][1] == {"turn": "awaiting_model", "session_id": None}
+        assert events[1][1] == {"turn": 1, "session_id": "conv_tools"}
+        assert events[4][1] == {"tool_name": "read_file", "arguments": '{"Path": "config.yaml"}'}
+        assert events[5][1] == {"tool_name": "read_file", "result": "port: 8080"}
+        assert events[7][1] == {"turn": 2, "session_id": "conv_tools"}
 
-    async def test_parse_recovery_retries_in_same_session_and_succeeds(
-        self, sdk_stub: None
+    async def test_parse_recovery_resumes_same_conversation_and_sums_usage(
+        self, cli_stub: Path
     ) -> None:
-        recorder = _AgentRecorder(
+        recorder = _SubprocessRecorder(
             [
-                _ChatResponse([Text("Not valid JSON at all.")]),
-                _ChatResponse([Text('{"verdict": "ship"}')]),
+                _FakeProcess(
+                    _std_events(
+                        "Not valid JSON at all.",
+                        conv_id="conv_rec",
+                        input_tokens=100,
+                        output_tokens=20,
+                    )
+                ),
+                _FakeProcess(
+                    _std_events(
+                        '{"verdict": "ship"}',
+                        conv_id="conv_rec",
+                        structured_output={"verdict": "ship"},
+                        input_tokens=50,
+                        output_tokens=10,
+                    )
+                ),
             ]
         )
         events: list[tuple[str, dict[str, Any]]] = []
 
-        with patch.object(agy_mod, "Agent", recorder):
+        with patch("asyncio.create_subprocess_exec", new=recorder):
             provider = AntigravityProvider()
             agent = _agent(output={"verdict": OutputField(type="string")})
             output = await provider.execute(
@@ -473,103 +544,114 @@ class TestStreamingEventsAndStructuredOutput:
             )
 
         assert output.content == {"verdict": "ship"}
-        assert len(recorder.configs) == 1  # Re-prompted inside the same Agent session!
-        assert len(recorder.prompts) == 2
+        assert len(recorder.calls) == 2
+        assert "--conversation=conv_rec" in recorder.calls[1]["cmd"]
+        assert output.input_tokens == 150
+        assert output.output_tokens == 30
+        assert output.tokens_used == 180
         recovery_events = [d for t, d in events if t == "agent_parse_recovery"]
         assert len(recovery_events) == 1
         assert recovery_events[0]["reason"] == "syntax"
 
-    async def test_structured_output_pydantic_fast_path(self, sdk_stub: None) -> None:
-        class _Summary(BaseModel):
-            summary: str
-
-        recorder = _AgentRecorder(
-            [_ChatResponse([Text("prose")], structured=_Summary(summary="clean"))]
-        )
-        with patch.object(agy_mod, "Agent", recorder):
-            provider = AntigravityProvider()
-            agent = _agent(output={"summary": OutputField(type="string")})
-            output = await provider.execute(agent, {}, "Summarize.")
-
-        assert output.content == {"summary": "clean"}
-
 
 class TestSessionResumeInterruptAndTimeout:
-    async def test_session_resume_passes_conversation_id_and_computes_usage_delta(
-        self, sdk_stub: None
+    async def test_session_resume_passes_conversation_flag_and_preserves_other_ids(
+        self, cli_stub: Path
     ) -> None:
-        prior = _UsageMetadata(
-            prompt_tokens=100,
-            completion_tokens=40,
-            total_tokens=140,
-            cached_content_token_count=10,
+        recorder = _SubprocessRecorder(
+            [_FakeProcess(_std_events("resumed ok", conv_id="conv_prior"))]
         )
-        after = _UsageMetadata(
-            prompt_tokens=160,
-            completion_tokens=55,
-            total_tokens=215,
-            cached_content_token_count=25,
-        )
-        recorder = _AgentRecorder(
-            [_ChatResponse([Text("resumed ok")])],
-            conversation_id="conv_prior",
-            initial_usage=prior,
-            post_turn_usage=after,
-        )
-        with patch.object(agy_mod, "Agent", recorder):
+        with patch("asyncio.create_subprocess_exec", new=recorder):
             provider = AntigravityProvider()
             provider.set_resume_session_ids({"analyst": "conv_prior", "other": "conv_other"})
-            output = await provider.execute(_agent(), {}, "Continue.")
+            output = await provider.execute(_agent(tools=[]), {}, "Continue.", tools=[])
 
-        assert recorder.configs[0].conversation_id == "conv_prior"
+        cmd = recorder.calls[0]["cmd"]
+        assert "--conversation=conv_prior" in cmd
+        # Resumed conversations retain their original agent; --agent is omitted.
+        assert not any(a.startswith("--agent=") for a in cmd)
         assert output.session_id == "conv_prior"
-        assert output.input_tokens == 60
-        assert output.output_tokens == 15
-        assert output.tokens_used == 75
-        assert output.cache_read_tokens == 15
         assert provider.get_session_ids() == {
             "analyst": "conv_prior",
             "other": "conv_other",
         }
 
-    async def test_mid_stream_interrupt_returns_partial_output_and_cancels(
-        self, sdk_stub: None
+    async def test_mid_stream_interrupt_terminates_process_and_returns_partial(
+        self, cli_stub: Path
     ) -> None:
         interrupt = asyncio.Event()
-        response = _ChatResponse(
-            [Text("partial text"), Text(" should not arrive")],
-            interrupt_after_first=interrupt,
-        )
-        recorder = _AgentRecorder([response], conversation_id="conv_int")
-        with patch.object(agy_mod, "Agent", recorder):
+        events: list[dict[str, Any] | str] = [
+            {"event": "init", "conversation_id": "conv_int", "init": {}},
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv_int",
+                    "step_index": 1,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "partial text",
+                },
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv_int",
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": " should not arrive",
+                },
+            },
+        ]
+        proc = _FakeProcess(events, interrupt_after_line=(1, interrupt))
+        recorder = _SubprocessRecorder([proc])
+
+        with patch("asyncio.create_subprocess_exec", new=recorder):
             provider = AntigravityProvider()
             agent = _agent(output={"answer": OutputField(type="string")})
-            output = await provider.execute(
-                agent, {}, "Start.", interrupt_signal=interrupt
-            )
+            output = await provider.execute(agent, {}, "Start.", interrupt_signal=interrupt)
 
         assert output.partial is True
         assert output.content == {"response": "partial text"}
         assert output.session_id == "conv_int"
-        assert response.cancelled is True
+        assert proc.terminated is True
 
-    async def test_max_session_seconds_timeout_cancels_and_records_session_id(
-        self, sdk_stub: None
+    async def test_max_session_seconds_timeout_kills_process_and_records_session_id(
+        self, cli_stub: Path
     ) -> None:
-        response = _ChatResponse([Text("slow")], delay_per_chunk=0.2)
-        recorder = _AgentRecorder([response], conversation_id="conv_slow")
-        with patch.object(agy_mod, "Agent", recorder):
-            provider = AntigravityProvider(max_session_seconds=0.03)
+        events: list[dict[str, Any] | str] = [
+            {"event": "init", "conversation_id": "conv_slow", "init": {}},
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv_slow",
+                    "step_index": 1,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "too slow",
+                },
+            },
+        ]
+        proc = _FakeProcess(events, delay_per_line=0.05)
+        recorder = _SubprocessRecorder([proc])
+
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider(max_session_seconds=0.07)
             with pytest.raises(ProviderError, match="exceeded maximum session duration") as exc:
                 await provider.execute(_agent(), {}, "Slow task.")
 
         assert exc.value.is_retryable is False
-        assert response.cancelled is True
+        assert proc.terminated is True
         assert provider.get_session_ids() == {"analyst": "conv_slow"}
 
-    async def test_rate_limit_error_marked_retryable(self, sdk_stub: None) -> None:
-        recorder = _AgentRecorder([RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")])
-        with patch.object(agy_mod, "Agent", recorder):
+    async def test_rate_limit_error_marked_retryable(self, cli_stub: Path) -> None:
+        proc = _FakeProcess(
+            [],
+            returncode=1,
+            stderr="Error: 429 RESOURCE_EXHAUSTED: subscription quota exceeded",
+        )
+        recorder = _SubprocessRecorder([proc])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
             provider = AntigravityProvider()
             with pytest.raises(ProviderError) as exc_info:
                 await provider.execute(_agent(), {}, "Prompt.")
