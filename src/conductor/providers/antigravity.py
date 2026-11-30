@@ -158,7 +158,7 @@ def find_agy_cli(explicit_path: str | Path | None = None) -> str | None:
         Resolved path to the ``agy`` executable, or ``None`` if not found.
     """
     if explicit_path is not None:
-        candidate = Path(explicit_path).expanduser()
+        candidate = Path(explicit_path).expanduser().resolve()
         if candidate.is_file():
             return str(candidate)
         logger.warning("Configured agy cli_path=%r does not exist.", str(explicit_path))
@@ -166,7 +166,7 @@ def find_agy_cli(explicit_path: str | Path | None = None) -> str | None:
 
     env_override = os.environ.get(_CLI_ENV_VAR)
     if env_override is not None and env_override.strip():
-        candidate = Path(env_override.strip()).expanduser()
+        candidate = Path(env_override.strip()).expanduser().resolve()
         if candidate.is_file():
             return str(candidate)
         logger.warning(
@@ -178,7 +178,7 @@ def find_agy_cli(explicit_path: str | Path | None = None) -> str | None:
 
     which_hit = shutil.which("agy")
     if which_hit:
-        return which_hit
+        return str(Path(which_hit).resolve())
 
     home = Path.home()
     for fallback in (
@@ -189,7 +189,7 @@ def find_agy_cli(explicit_path: str | Path | None = None) -> str | None:
         Path("/usr/bin/agy"),
     ):
         if fallback.is_file():
-            return str(fallback)
+            return str(fallback.resolve())
 
     return None
 
@@ -306,8 +306,7 @@ class AntigravityProvider(AgentProvider):
         # Forwarded directly via ``agy --effort <level>``.
         reasoning_effort=("low", "medium", "high", "xhigh"),
         # Enforced via ``agy --json-schema`` plus prompt schema injection and
-        # in-session ``--conversation`` parse recovery, matching ``codex`` and
-        # ``claude-agent-sdk``.
+        # parse recovery (in-session for tool-enabled agents).
         structured_output="prompt_injection",
         # ``interrupt_signal`` terminates the active ``agy`` subprocess and
         # returns accumulated partial output.
@@ -316,7 +315,8 @@ class AntigravityProvider(AgentProvider):
         # NDJSON streaming, and parse-recovery turns.
         max_session_seconds=True,
         # ``conversation_id`` is captured from the initial ``init`` event and
-        # reattached via ``agy --conversation <id>`` on ``conductor resume``.
+        # reattached via ``agy --conversation <id>`` on ``conductor resume``
+        # for tool-enabled agents only; toolless resume fails closed.
         checkpoint_resume=True,
         # Token counts (input, output, cache_read, total) come from ``result.usage``.
         usage_tracking=True,
@@ -531,6 +531,24 @@ class AntigravityProvider(AgentProvider):
         with suppress(Exception):
             await asyncio.wait_for(proc.wait(), timeout=1.0)
 
+    @staticmethod
+    async def _drain_stderr(reader: asyncio.StreamReader) -> bytes:
+        """Drain stderr concurrently, retaining only a bounded diagnostic tail."""
+        tail = bytearray()
+        while chunk := await reader.read(4096):
+            tail.extend(chunk)
+            if len(tail) > _STDERR_PREVIEW_LIMIT:
+                del tail[:-_STDERR_PREVIEW_LIMIT]
+        return bytes(tail)
+
+    @staticmethod
+    async def _finish_process(
+        proc: asyncio.subprocess.Process,
+        stderr_task: asyncio.Task[bytes] | None,
+    ) -> bytes:
+        await proc.wait()
+        return await stderr_task if stderr_task is not None else b""
+
     async def _await_with_guards(
         self,
         coro: Any,
@@ -595,6 +613,10 @@ class AntigravityProvider(AgentProvider):
                 return None, True
             return main_task.result(), False
         finally:
+            if not main_task.done():
+                main_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await main_task
             if not interrupt_task.done():
                 interrupt_task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
@@ -730,7 +752,13 @@ class AntigravityProvider(AgentProvider):
                     usage=_UsageSnapshot(),
                 )
 
+            stderr_task = (
+                asyncio.create_task(self._drain_stderr(proc.stderr))
+                if proc.stderr is not None
+                else None
+            )
             try:
+                interrupted = False
                 if use_stdin_stream and proc.stdin is not None:
                     ndjson_msg = (
                         json.dumps(
@@ -743,12 +771,20 @@ class AntigravityProvider(AgentProvider):
                         + b"\n"
                     )
                     proc.stdin.write(ndjson_msg)
-                    await proc.stdin.drain()
+                    _, interrupted = await self._await_with_guards(
+                        proc.stdin.drain(),
+                        agent_name=agent.name,
+                        max_session_seconds=max_session_seconds,
+                        deadline=deadline,
+                        turn_count=starting_turn_count,
+                        interrupt_signal=interrupt_signal,
+                    )
                     proc.stdin.close()
+                    if interrupted:
+                        await self._terminate_process(proc)
 
                 turn_count = starting_turn_count
                 in_model_turn = False
-                interrupted = False
                 all_text_parts: list[str] = []
                 step_text_parts: list[str] = []
                 non_json_lines: list[str] = []
@@ -760,7 +796,7 @@ class AntigravityProvider(AgentProvider):
                 seen_result = False
 
                 assert proc.stdout is not None
-                while True:
+                while not interrupted:
                     try:
                         raw_line, line_interrupted = await self._await_with_guards(
                             proc.stdout.readline(),
@@ -944,10 +980,11 @@ class AntigravityProvider(AgentProvider):
                                 )
 
                     elif event_kind == "result":
-                        seen_result = True
                         res = payload.get("result")
                         if not isinstance(res, Mapping):
-                            continue
+                            raise ProviderError(
+                                f"Malformed Antigravity CLI result for agent '{agent.name}'."
+                            )
                         res_conv_id = res.get("conversation_id")
                         if isinstance(res_conv_id, str) and res_conv_id:
                             session_id = res_conv_id
@@ -966,7 +1003,7 @@ class AntigravityProvider(AgentProvider):
                         finished_reason = str(res.get("finished_reason") or "")
                         if finished_reason == "interrupted":
                             interrupted = True
-                        elif status == "ERROR" or finished_reason == "error":
+                        elif status != "SUCCESS" or finished_reason == "error":
                             err_detail = str(
                                 res.get("error")
                                 or res.get("error_message")
@@ -979,6 +1016,7 @@ class AntigravityProvider(AgentProvider):
                                 suggestion=_classify_cli_error_suggestion(err_detail),
                                 is_retryable=_is_retryable_message(err_detail),
                             )
+                        seen_result = True
 
                     elif event_kind == "error":
                         err_obj = payload.get("error")
@@ -1000,14 +1038,18 @@ class AntigravityProvider(AgentProvider):
                         interrupted = True
                         break
 
-                stderr_bytes = b""
-                if proc.stderr is not None and not interrupted:
-                    with suppress(Exception):
-                        stderr_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
-
                 if not interrupted:
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
-                    if proc.returncode not in (0, None) and not seen_result:
+                    stderr_bytes, interrupted = await self._await_with_guards(
+                        self._finish_process(proc, stderr_task),
+                        agent_name=agent.name,
+                        max_session_seconds=max_session_seconds,
+                        deadline=deadline,
+                        turn_count=turn_count,
+                        interrupt_signal=interrupt_signal,
+                    )
+                    if interrupted:
+                        await self._terminate_process(proc)
+                    elif proc.returncode != 0 or not seen_result:
                         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
                         combined_parts = [
                             ln
@@ -1018,11 +1060,15 @@ class AntigravityProvider(AgentProvider):
                         detail = (
                             combined[-_STDERR_PREVIEW_LIMIT:]
                             if combined
-                            else f"agy exited with status {proc.returncode}"
+                            else (
+                                f"agy exited with status {proc.returncode}"
+                                if proc.returncode != 0
+                                else "missing terminal result"
+                            )
                         )
                         raise ProviderError(
-                            f"Antigravity CLI exited with code {proc.returncode} for agent "
-                            f"'{agent.name}': {detail}",
+                            f"Antigravity CLI did not complete successfully for agent "
+                            f"'{agent.name}' (exit code {proc.returncode}): {detail}",
                             suggestion=_classify_cli_error_suggestion(detail),
                             is_retryable=_is_retryable_message(detail),
                         )
@@ -1033,6 +1079,11 @@ class AntigravityProvider(AgentProvider):
             finally:
                 if proc.returncode is None:
                     await self._terminate_process(proc)
+                if stderr_task is not None:
+                    if not stderr_task.done():
+                        stderr_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await stderr_task
         finally:
             if temp_ctx is not None:
                 temp_ctx.cleanup()
@@ -1069,14 +1120,16 @@ class AntigravityProvider(AgentProvider):
         max_session_seconds: float | None,
         deadline: float | None,
         event_callback: EventCallback | None,
-    ) -> tuple[dict[str, Any], str, _UsageSnapshot, str | None]:
+        interrupt_signal: asyncio.Event | None,
+        initial_prompt: str,
+    ) -> tuple[dict[str, Any], str, _UsageSnapshot, str | None, bool]:
         """Validate structured output, running in-session recovery turns on failure."""
         raw = outcome.final_text
         total_usage = outcome.usage
         session_id = outcome.session_id
 
         if not agent.output:
-            return {"response": raw}, raw, total_usage, session_id
+            return {"response": raw}, raw, total_usage, session_id, outcome.interrupted
 
         attempt = 0
         current_raw = raw
@@ -1095,7 +1148,7 @@ class AntigravityProvider(AgentProvider):
                     parsed = parse_json_output(current_raw)
                 normalized = normalize_agent_output(parsed, agent.output)
                 validate_output(normalized, agent.output)
-                return normalized, current_raw, total_usage, session_id
+                return normalized, current_raw, total_usage, session_id, outcome.interrupted
             except ValidationError as exc:
                 last_error = exc
                 is_schema_failure = not isinstance(
@@ -1106,7 +1159,7 @@ class AntigravityProvider(AgentProvider):
                 is_schema_failure = False
 
             if outcome.interrupted:
-                return {"response": current_raw}, current_raw, total_usage, session_id
+                return {"response": current_raw}, current_raw, total_usage, session_id, True
 
             attempt += 1
             if attempt > _MAX_PARSE_RECOVERY_ATTEMPTS:
@@ -1125,6 +1178,10 @@ class AntigravityProvider(AgentProvider):
                 prompt_schema or {},
                 is_schema_failure=is_schema_failure,
             )
+            # A fresh isolated agent is required when tools are disabled: the
+            # CLI's persistence of custom-agent restrictions is not guaranteed.
+            if disable_tools:
+                recovery_prompt = f"{initial_prompt}\n\n{recovery_prompt}"
             retry_outcome = await self._run_cli_turn(
                 cli_path,
                 recovery_prompt,
@@ -1132,11 +1189,11 @@ class AntigravityProvider(AgentProvider):
                 model_name=model_name,
                 effort=effort,
                 json_schema=json_schema,
-                conversation_id=session_id,
+                conversation_id=None if disable_tools else session_id,
                 disable_tools=disable_tools,
                 max_session_seconds=max_session_seconds,
                 deadline=deadline,
-                interrupt_signal=None,
+                interrupt_signal=interrupt_signal,
                 event_callback=event_callback,
                 starting_turn_count=turn_count,
             )
@@ -1144,9 +1201,8 @@ class AntigravityProvider(AgentProvider):
             if retry_outcome.session_id is not None:
                 session_id = retry_outcome.session_id
             if retry_outcome.interrupted:
-                raise ProviderError(
-                    f"Agent '{agent.name}' parse recovery was interrupted before completion."
-                )
+                partial_raw = retry_outcome.final_text or current_raw
+                return {"response": partial_raw}, partial_raw, total_usage, session_id, True
             current_raw = retry_outcome.final_text
             current_structured = retry_outcome.structured_output
             turn_count = retry_outcome.turn_count
@@ -1197,7 +1253,13 @@ class AntigravityProvider(AgentProvider):
 
         cli_path = self._require_cli_path()
         model_name = agent.model or self._default_model
-        resume_session_id = self._resume_session_ids.pop(agent.name, None)
+        resume_session_id = self._resume_session_ids.get(agent.name)
+        if disable_tools and resume_session_id is not None:
+            raise ProviderError(
+                f"Cannot safely resume Antigravity agent '{agent.name}' with tools disabled.",
+                suggestion="Start a fresh workflow to preserve the tools: [] restriction.",
+            )
+        self._resume_session_ids.pop(agent.name, None)
 
         full_prompt = rendered_prompt
         # When ``disable_tools`` creates a fresh ``conductor-notools`` agent,
@@ -1242,7 +1304,7 @@ class AntigravityProvider(AgentProvider):
                 interrupt_signal=interrupt_signal,
                 event_callback=event_callback,
             )
-            content, final_raw, usage, session_id = await self._resolve_content(
+            content, final_raw, usage, session_id, partial = await self._resolve_content(
                 outcome,
                 cli_path=cli_path,
                 agent=agent,
@@ -1254,6 +1316,8 @@ class AntigravityProvider(AgentProvider):
                 max_session_seconds=max_session_seconds,
                 deadline=deadline,
                 event_callback=event_callback,
+                interrupt_signal=interrupt_signal,
+                initial_prompt=full_prompt,
             )
         except (ProviderError, ValidationError):
             raise
@@ -1274,6 +1338,6 @@ class AntigravityProvider(AgentProvider):
             output_tokens=usage.output_tokens,
             cache_read_tokens=usage.cache_read_tokens,
             model=outcome.resolved_model or model_name,
-            partial=outcome.interrupted,
+            partial=partial,
             session_id=session_id,
         )
