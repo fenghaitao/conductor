@@ -57,8 +57,11 @@ class _FakeStderr:
     def __init__(self, text: str = "") -> None:
         self._data = text.encode("utf-8")
 
-    async def read(self) -> bytes:
-        return self._data
+    async def read(self, n: int = -1) -> bytes:
+        if n < 0:
+            n = len(self._data)
+        chunk, self._data = self._data[:n], self._data[n:]
+        return chunk
 
 
 class _FakeStdin:
@@ -564,11 +567,11 @@ class TestSessionResumeInterruptAndTimeout:
         with patch("asyncio.create_subprocess_exec", new=recorder):
             provider = AntigravityProvider()
             provider.set_resume_session_ids({"analyst": "conv_prior", "other": "conv_other"})
-            output = await provider.execute(_agent(tools=[]), {}, "Continue.", tools=[])
+            output = await provider.execute(_agent(), {}, "Continue.")
 
         cmd = recorder.calls[0]["cmd"]
         assert "--conversation=conv_prior" in cmd
-        # Resumed conversations retain their original agent; --agent is omitted.
+        # Tool-enabled conversations resume without a custom agent.
         assert not any(a.startswith("--agent=") for a in cmd)
         assert output.session_id == "conv_prior"
         assert provider.get_session_ids() == {
@@ -657,3 +660,137 @@ class TestSessionResumeInterruptAndTimeout:
                 await provider.execute(_agent(), {}, "Prompt.")
 
         assert exc_info.value.is_retryable is True
+
+
+class TestLifecycleRegressions:
+    @pytest.mark.parametrize(
+        ("events", "returncode"),
+        [
+            ([], 0),
+            ([{"event": "result", "result": None}], 0),
+            ([{"event": "result", "result": {"status": "UNKNOWN"}}], 0),
+            (_std_events(), 1),
+        ],
+    )
+    async def test_incomplete_or_failed_process_is_not_success(
+        self, cli_stub: Path, events: list[dict[str, Any]], returncode: int
+    ) -> None:
+        recorder = _SubprocessRecorder([_FakeProcess(events, returncode=returncode)])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            with pytest.raises(ProviderError):
+                await AntigravityProvider().execute(_agent(), {}, "Prompt.")
+
+    async def test_stderr_is_drained_while_stdout_is_active(self, cli_stub: Path) -> None:
+        proc = _FakeProcess(_std_events(), stderr="x" * 100_000)
+        original_readline = proc.stdout.readline
+        drained = asyncio.Event()
+        original_read = proc.stderr.read
+
+        async def read_stderr(n: int = -1) -> bytes:
+            chunk = await original_read(n)
+            if not chunk:
+                drained.set()
+            return chunk
+
+        async def read_stdout() -> bytes:
+            await drained.wait()
+            return await original_readline()
+
+        with (
+            patch.object(proc.stderr, "read", new=read_stderr),
+            patch.object(proc.stdout, "readline", new=read_stdout),
+            patch("asyncio.create_subprocess_exec", new=_SubprocessRecorder([proc])),
+        ):
+            output = await asyncio.wait_for(
+                AntigravityProvider().execute(_agent(), {}, "Prompt."), timeout=2
+            )
+        assert output.content == {"response": "done"}
+
+    async def test_stdin_backpressure_obeys_deadline(self, cli_stub: Path) -> None:
+        proc = _FakeProcess(_std_events())
+
+        async def blocked_drain() -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(proc.stdin, "drain", new=blocked_drain),
+            patch("asyncio.create_subprocess_exec", new=_SubprocessRecorder([proc])),
+        ):
+            with pytest.raises(ProviderError, match="maximum session duration"):
+                await AntigravityProvider(max_session_seconds=0.05).execute(
+                    _agent(), {}, "x" * 70_000
+                )
+        assert proc.terminated
+
+    async def test_recovery_interrupt_returns_partial(self, cli_stub: Path) -> None:
+        interrupt = asyncio.Event()
+        recovery = _FakeProcess(
+            _std_events("partial recovery", conv_id="conv_rec"),
+            interrupt_after_line=(2, interrupt),
+        )
+        recorder = _SubprocessRecorder(
+            [_FakeProcess(_std_events("invalid JSON", conv_id="conv_rec")), recovery]
+        )
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            output = await AntigravityProvider().execute(
+                _agent(output={"answer": OutputField(type="string")}),
+                {},
+                "Prompt.",
+                interrupt_signal=interrupt,
+            )
+        assert output.partial
+        assert output.content == {"response": "partial recovery"}
+        assert recovery.terminated
+        assert len(recorder.calls) == 2
+
+    async def test_relative_cli_path_is_resolved_before_spawn(
+        self, cli_stub: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("ANTIGRAVITY_CLI_PATH", "./agy")
+        workdir = tmp_path / "workspace"
+        workdir.mkdir()
+        recorder = _SubprocessRecorder([_FakeProcess(_std_events())])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            await AntigravityProvider().execute(
+                _agent(working_dir=str(workdir)), {}, "Prompt."
+            )
+        assert recorder.calls[0]["cmd"][0] == str(cli_stub.resolve())
+
+    async def test_toolless_checkpoint_resume_fails_closed(self, cli_stub: Path) -> None:
+        provider = AntigravityProvider()
+        provider.set_resume_session_ids({"analyst": "conv_old"})
+        recorder = _SubprocessRecorder([])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            with pytest.raises(ProviderError, match="Cannot safely resume"):
+                await provider.execute(_agent(tools=[]), {}, "Continue.")
+        assert not recorder.calls
+        assert provider.get_session_ids() == {"analyst": "conv_old"}
+
+    async def test_toolless_recovery_uses_fresh_isolated_agent(self, cli_stub: Path) -> None:
+        recorder = _SubprocessRecorder(
+            [
+                _FakeProcess(_std_events("invalid JSON", conv_id="conv_old")),
+                _FakeProcess(
+                    _std_events(
+                        '{"answer": "ok"}',
+                        conv_id="conv_new",
+                        structured_output={"answer": "ok"},
+                    )
+                ),
+            ]
+        )
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            output = await AntigravityProvider().execute(
+                _agent(tools=[], output={"answer": OutputField(type="string")}),
+                {},
+                "Original task.",
+            )
+        assert output.content == {"answer": "ok"}
+        assert output.session_id == "conv_new"
+        cmd = recorder.calls[1]["cmd"]
+        assert "--agent=conductor-notools" in cmd
+        assert not any(arg.startswith("--conversation=") for arg in cmd)
+        assert "--dangerously-skip-permissions" not in cmd
+        assert "inheritCustomizations: false" in recorder.calls[1]["notools_md"]
+        assert any("Original task." in arg for arg in cmd)
