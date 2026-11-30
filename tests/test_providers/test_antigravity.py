@@ -750,7 +750,7 @@ class TestLifecycleRegressions:
         recorder = _SubprocessRecorder([_FakeProcess(_std_events())])
         with patch("asyncio.create_subprocess_exec", new=recorder):
             await AntigravityProvider().execute(_agent(working_dir=str(workdir)), {}, "Prompt.")
-        assert recorder.calls[0]["cmd"][0] == str(cli_stub.resolve())
+        assert recorder.calls[0]["cmd"][0] == str(cli_stub.absolute())
 
     async def test_toolless_checkpoint_restarts_without_exporting_id(self, cli_stub: Path) -> None:
         provider = AntigravityProvider()
@@ -791,7 +791,6 @@ class TestLifecycleRegressions:
         assert "--dangerously-skip-permissions" not in cmd
         assert "inheritCustomizations: false" in recorder.calls[1]["notools_md"]
         assert any("Original task." in arg for arg in cmd)
-
 
     async def test_toolless_failure_does_not_export_session(self, cli_stub: Path) -> None:
         events = _std_events(conv_id="conv_failed")[:1]
@@ -852,10 +851,13 @@ class TestLifecycleRegressions:
         assert output.raw_response == "authoritative"
         assert messages == ["streamed"]
 
-    async def test_recovery_includes_invalid_structured_payload(self, cli_stub: Path) -> None:
+    @pytest.mark.parametrize("raw_text", ["", "Let me inspect the workspace first."])
+    async def test_recovery_includes_invalid_structured_payload(
+        self, cli_stub: Path, raw_text: str
+    ) -> None:
         recorder = _SubprocessRecorder(
             [
-                _FakeProcess(_std_events("", structured_output={"wrong": "value"})),
+                _FakeProcess(_std_events(raw_text, structured_output={"wrong": "value"})),
                 _FakeProcess(_std_events("", structured_output={"answer": "ok"})),
             ]
         )

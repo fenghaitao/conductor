@@ -161,7 +161,9 @@ def find_agy_cli(explicit_path: str | Path | None = None) -> str | None:
         candidate = Path(explicit_path).expanduser().absolute()
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
-        logger.warning("Configured agy cli_path=%r is missing or not executable.", str(explicit_path))
+        logger.warning(
+            "Configured agy cli_path=%r is missing or not executable.", str(explicit_path)
+        )
         return None
 
     env_override = os.environ.get(_CLI_ENV_VAR)
@@ -944,7 +946,9 @@ class AntigravityProvider(AgentProvider):
                                     )
                                 if step_idx >= 0 and tool_key in started_tool_steps:
                                     continue
-                                started_tool_steps[tool_key] = started_tool_steps.get(tool_key, 0) + 1
+                                started_tool_steps[tool_key] = (
+                                    started_tool_steps.get(tool_key, 0) + 1
+                                )
                                 self._safe_emit(
                                     event_callback,
                                     "agent_tool_start",
@@ -1075,9 +1079,7 @@ class AntigravityProvider(AgentProvider):
                     elif proc.returncode != 0 or not seen_result:
                         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
                         combined_parts = [
-                            ln
-                            for ln in (*stderr_text.splitlines(), *non_json_lines)
-                            if ln.strip()
+                            ln for ln in (*stderr_text.splitlines(), *non_json_lines) if ln.strip()
                         ]
                         combined = "\n".join(combined_parts).strip() or stderr_text
                         detail = (
@@ -1195,9 +1197,14 @@ class AntigravityProvider(AgentProvider):
                 is_schema_failure=is_schema_failure,
                 error=str(last_error),
             )
-            recovery_input = current_raw
-            if not recovery_input.strip() and current_structured is not None:
-                recovery_input = json.dumps(current_structured, ensure_ascii=False)
+            if current_structured is not None:
+                recovery_input = (
+                    current_structured
+                    if isinstance(current_structured, str)
+                    else json.dumps(current_structured, ensure_ascii=False)
+                )
+            else:
+                recovery_input = current_raw
             recovery_prompt = build_parse_recovery_prompt(
                 str(last_error),
                 recovery_input,
