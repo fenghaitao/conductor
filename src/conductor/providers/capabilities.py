@@ -207,6 +207,7 @@ _PROVIDER_CLASS_PATHS: Final[dict[str, str]] = {
     "claude-subscription": "conductor.providers.claude:ClaudeProvider",
     "pydantic-deep": "conductor.providers.pydantic_deep:PydanticDeepProvider",
     "codex": "conductor.providers.codex:CodexProvider",
+    "antigravity": "conductor.providers.antigravity:AntigravityProvider",
 }
 
 # Provider names that appear in the schema / factory but are not yet

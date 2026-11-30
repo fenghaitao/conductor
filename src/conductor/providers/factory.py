@@ -11,6 +11,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Literal
 
 from conductor.exceptions import ProviderError
+from conductor.providers.antigravity import ANTIGRAVITY_SDK_AVAILABLE, AntigravityProvider
 from conductor.providers.base import AgentProvider
 from conductor.providers.claude import ANTHROPIC_SDK_AVAILABLE, ClaudeProvider
 from conductor.providers.claude_agent_sdk import (
@@ -36,6 +37,7 @@ async def create_provider(
         "claude-agent-sdk",
         "claude-subscription",
         "codex",
+        "antigravity",
     ] = "copilot",
     validate: bool = True,
     mcp_servers: dict[str, Any] | None = None,
@@ -73,8 +75,9 @@ async def create_provider(
             (``low`` / ``medium`` / ``high`` / ``xhigh``) applied when an agent
             does not specify its own ``reasoning.effort``.
         skill_directories: Directories to load skills from for agent sessions
-            (Copilot provider only; ignored for other providers).  Paths must
-            be absolute—resolve relative paths before calling this function.
+            (Copilot and Antigravity providers; ignored for other providers).
+            Paths must be absolute—resolve relative paths before calling this
+            function.
         provider_settings: Structured ``runtime.provider`` settings. Only
             applied when ``provider_type == "copilot"`` and the settings
             opted into custom routing; ignored for all other providers
@@ -224,11 +227,37 @@ async def create_provider(
                 default_reasoning_effort=default_reasoning_effort,
                 checkpoint_state=checkpoint_state,
             )
+        case "antigravity":
+            if not ANTIGRAVITY_SDK_AVAILABLE:
+                raise ProviderError(
+                    "antigravity provider requires the google-antigravity package",
+                    suggestion="Install with: uv add 'google-antigravity>=0.1.24'",
+                )
+            # Antigravity's LocalAgentConfig delegates sampling to the runtime
+            # harness; refuse unsupported sampling controls loudly rather than
+            # silently dropping them.
+            if temperature is not None:
+                raise ProviderError(
+                    f"antigravity does not support `temperature` (received {temperature!r}).",
+                    suggestion="Remove `runtime.temperature` for workflows that use antigravity.",
+                )
+            if max_tokens is not None:
+                raise ProviderError(
+                    f"antigravity does not support `max_tokens` (received {max_tokens!r}).",
+                    suggestion="Remove `runtime.max_tokens` for workflows that use antigravity.",
+                )
+            provider = AntigravityProvider(
+                model=default_model,
+                mcp_servers=mcp_servers,
+                max_session_seconds=max_session_seconds,
+                default_reasoning_effort=default_reasoning_effort,
+                skill_directories=skill_directories,
+            )
         case _:
             raise ProviderError(
                 f"Unknown provider: {provider_type}",
                 suggestion="Valid providers are: copilot, openai-agents, claude, "
-                "claude-subscription, pydantic-deep, claude-agent-sdk, codex",
+                "claude-subscription, pydantic-deep, claude-agent-sdk, codex, antigravity",
             )
 
     if validate:

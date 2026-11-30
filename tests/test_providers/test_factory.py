@@ -415,3 +415,52 @@ class TestClaudeAgentSdkFactoryRejections:
         )
         assert isinstance(provider, ClaudeAgentSdkProvider)
         await provider.close()
+
+
+class TestAntigravityFactory:
+    """Tests for antigravity provider creation and sampling-parameter guards."""
+
+    @patch("conductor.providers.factory.ANTIGRAVITY_SDK_AVAILABLE", False)
+    @pytest.mark.asyncio
+    async def test_factory_raises_when_sdk_missing(self) -> None:
+        with pytest.raises(ProviderError, match="google-antigravity"):
+            await create_provider("antigravity", validate=False)
+
+    @patch("conductor.providers.factory.ANTIGRAVITY_SDK_AVAILABLE", True)
+    @patch("conductor.providers.antigravity.ANTIGRAVITY_SDK_AVAILABLE", True)
+    @pytest.mark.asyncio
+    async def test_factory_rejects_temperature(self) -> None:
+        with pytest.raises(ProviderError, match="does not support `temperature`"):
+            await create_provider("antigravity", validate=False, temperature=0.4)
+
+    @patch("conductor.providers.factory.ANTIGRAVITY_SDK_AVAILABLE", True)
+    @patch("conductor.providers.antigravity.ANTIGRAVITY_SDK_AVAILABLE", True)
+    @pytest.mark.asyncio
+    async def test_factory_rejects_max_tokens(self) -> None:
+        with pytest.raises(ProviderError, match="does not support `max_tokens`"):
+            await create_provider("antigravity", validate=False, max_tokens=2048)
+
+    @patch("conductor.providers.factory.ANTIGRAVITY_SDK_AVAILABLE", True)
+    @patch("conductor.providers.antigravity.ANTIGRAVITY_SDK_AVAILABLE", True)
+    @pytest.mark.asyncio
+    async def test_factory_forwards_supported_params(self) -> None:
+        from conductor.providers.antigravity import AntigravityProvider
+
+        mcp = {"local": {"type": "stdio", "command": "python3"}}
+        skills = ["/abs/skills"]
+        provider = await create_provider(
+            "antigravity",
+            validate=False,
+            default_model="gemini-3.8-flash",
+            mcp_servers=mcp,
+            max_session_seconds=300.0,
+            default_reasoning_effort="high",
+            skill_directories=skills,
+        )
+        assert isinstance(provider, AntigravityProvider)
+        assert provider._default_model == "gemini-3.8-flash"
+        assert provider._mcp_servers == mcp
+        assert provider._max_session_seconds == 300.0
+        assert provider._default_reasoning_effort == "high"
+        assert provider._skill_directories == skills
+        await provider.close()

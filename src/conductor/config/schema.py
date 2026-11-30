@@ -644,6 +644,7 @@ class AgentDef(BaseModel):
             "claude-agent-sdk",
             "claude-subscription",
             "codex",
+            "antigravity",
         ]
         | None
     ) = None
@@ -1618,6 +1619,7 @@ class ProviderSettings(BaseModel):
         "claude-subscription",
         "pydantic-deep",
         "codex",
+        "antigravity",
     ] = "copilot"
     """SDK provider to use for agent execution."""
 

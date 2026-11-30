@@ -58,6 +58,9 @@ codex = [
 claude-agent-sdk = [
     "claude-agent-sdk>=0.1.64",
 ]
+antigravity = [
+    "google-antigravity>=0.1.24",
+]
 pydantic-deep = ["pydantic-deep>=0.3.14"]
 
 [project.urls]

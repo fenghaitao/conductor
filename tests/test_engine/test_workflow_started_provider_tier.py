@@ -77,6 +77,15 @@ class TestProvidersBlock:
         assert sdk_meta["upstream_pin"] is not None
         assert "claude-agent-sdk" in sdk_meta["upstream_pin"]
 
+    def test_antigravity_experimental_provider_surfaces_in_block(self) -> None:
+        """antigravity shows up with tier=experimental and google-antigravity upstream_pin."""
+        engine = _engine([AgentDef(name="a", prompt="hi", provider="antigravity")])
+        data = engine.build_workflow_started_data()
+        agy_meta = data["providers"]["antigravity"]
+        assert agy_meta["tier"] == "experimental"
+        assert agy_meta["upstream_pin"] is not None
+        assert "google-antigravity" in agy_meta["upstream_pin"]
+
     def test_unknown_provider_gets_unresolved_stub(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """When CAPABILITIES is missing/broken, emit status='unresolved' (NOT tier='unknown').
 
