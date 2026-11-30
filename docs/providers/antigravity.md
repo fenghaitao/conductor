@@ -59,13 +59,15 @@ workflow:
   `tool` `ACTIVE`/`DONE` updates) into Conductor's `agent_message`,
   `agent_tool_start`, and `agent_tool_complete` events.
 - **Structured Output**: Passes the translated JSON Schema via `agy --json-schema`,
-  appends schema guidance to the prompt, and runs up to 2 parse-recovery turns
+  appends a short completion reminder to the initial prompt, and runs up to 2
+  parse-recovery turns with schema guidance
   if validation fails. Tool-enabled agents recover in the same conversation;
   `tools: []` agents recover in a fresh isolated custom agent with the original
   prompt and correction instructions.
 - **Checkpoint Resume**: Captures `conversation_id` from the initial `init`
   event so tool-enabled agents can reconnect via `agy --conversation <id>`.
-  Resuming an agent with `tools: []` is refused until the CLI's preservation of
-  custom-agent tool restrictions can be verified. Start a fresh workflow instead.
+  Agents with `tools: []` do not checkpoint conversation IDs and restart in a
+  fresh isolated custom agent on workflow resume, preserving completed upstream
+  outputs without reusing potentially unrestricted conversations.
 - **Sampling Controls**: `runtime.temperature` and `runtime.max_tokens` are
   rejected at provider creation because sampling is controlled by `agy`.
