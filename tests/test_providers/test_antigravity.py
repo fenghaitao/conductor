@@ -221,6 +221,7 @@ def cli_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Provide a dummy ``agy`` binary via ``ANTIGRAVITY_CLI_PATH``."""
     fake_agy = tmp_path / "agy"
     fake_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_agy.chmod(0o755)
     monkeypatch.setenv("ANTIGRAVITY_CLI_PATH", str(fake_agy))
     return fake_agy
 
@@ -237,6 +238,7 @@ class TestCliDiscoveryAndValidation:
     ) -> None:
         binary = tmp_path / "agy"
         binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        binary.chmod(0o755)
         provider = AntigravityProvider()
 
         monkeypatch.setenv("ANTIGRAVITY_CLI_PATH", str(binary))
@@ -257,6 +259,7 @@ class TestCliDiscoveryAndValidation:
         local_agy = tmp_path / ".local" / "bin" / "agy"
         local_agy.parent.mkdir(parents=True)
         local_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+        local_agy.chmod(0o755)
         with (
             patch("shutil.which", return_value=None),
             patch("pathlib.Path.home", return_value=tmp_path),
@@ -558,7 +561,7 @@ class TestStreamingEventsAndStructuredOutput:
 
 
 class TestSessionResumeInterruptAndTimeout:
-    async def test_session_resume_passes_conversation_flag_and_preserves_other_ids(
+    async def test_session_resume_passes_conversation_flag_and_exports_only_active_ids(
         self, cli_stub: Path
     ) -> None:
         recorder = _SubprocessRecorder(
@@ -574,10 +577,7 @@ class TestSessionResumeInterruptAndTimeout:
         # Tool-enabled conversations resume without a custom agent.
         assert not any(a.startswith("--agent=") for a in cmd)
         assert output.session_id == "conv_prior"
-        assert provider.get_session_ids() == {
-            "analyst": "conv_prior",
-            "other": "conv_other",
-        }
+        assert provider.get_session_ids() == {"analyst": "conv_prior"}
 
     async def test_mid_stream_interrupt_terminates_process_and_returns_partial(
         self, cli_stub: Path
@@ -752,17 +752,17 @@ class TestLifecycleRegressions:
             await AntigravityProvider().execute(_agent(working_dir=str(workdir)), {}, "Prompt.")
         assert recorder.calls[0]["cmd"][0] == str(cli_stub.resolve())
 
-    async def test_toolless_checkpoint_resume_fails_closed(self, cli_stub: Path) -> None:
+    async def test_toolless_checkpoint_restarts_without_exporting_id(self, cli_stub: Path) -> None:
         provider = AntigravityProvider()
         provider.set_resume_session_ids({"analyst": "conv_old"})
-        recorder = _SubprocessRecorder([])
-        with (
-            patch("asyncio.create_subprocess_exec", new=recorder),
-            pytest.raises(ProviderError, match="Cannot safely resume"),
-        ):
-            await provider.execute(_agent(tools=[]), {}, "Continue.")
-        assert not recorder.calls
-        assert provider.get_session_ids() == {"analyst": "conv_old"}
+        recorder = _SubprocessRecorder([_FakeProcess(_std_events(conv_id="conv_new"))])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            output = await provider.execute(_agent(tools=[]), {}, "Continue.")
+        cmd = recorder.calls[0]["cmd"]
+        assert "--agent=conductor-notools" in cmd
+        assert not any(arg.startswith("--conversation=") for arg in cmd)
+        assert output.session_id is None
+        assert provider.get_session_ids() == {}
 
     async def test_toolless_recovery_uses_fresh_isolated_agent(self, cli_stub: Path) -> None:
         recorder = _SubprocessRecorder(
@@ -784,10 +784,131 @@ class TestLifecycleRegressions:
                 "Original task.",
             )
         assert output.content == {"answer": "ok"}
-        assert output.session_id == "conv_new"
+        assert output.session_id is None
         cmd = recorder.calls[1]["cmd"]
         assert "--agent=conductor-notools" in cmd
         assert not any(arg.startswith("--conversation=") for arg in cmd)
         assert "--dangerously-skip-permissions" not in cmd
         assert "inheritCustomizations: false" in recorder.calls[1]["notools_md"]
         assert any("Original task." in arg for arg in cmd)
+
+
+    async def test_toolless_failure_does_not_export_session(self, cli_stub: Path) -> None:
+        events = _std_events(conv_id="conv_failed")[:1]
+        recorder = _SubprocessRecorder([_FakeProcess(events, returncode=1)])
+        provider = AntigravityProvider()
+        with patch("asyncio.create_subprocess_exec", new=recorder), pytest.raises(ProviderError):
+            await provider.execute(_agent(tools=[]), {}, "Prompt.")
+        assert provider.get_session_ids() == {}
+
+    @pytest.mark.parametrize("error", [BrokenPipeError, ConnectionResetError])
+    async def test_stdin_failure_preserves_cli_diagnostics(
+        self, cli_stub: Path, error: type[Exception]
+    ) -> None:
+        proc = _FakeProcess([], returncode=1, stderr="429 rate limit exceeded")
+
+        async def broken_drain() -> None:
+            raise error()
+
+        with (
+            patch.object(proc.stdin, "drain", new=broken_drain),
+            patch("asyncio.create_subprocess_exec", new=_SubprocessRecorder([proc])),
+            pytest.raises(ProviderError, match="429 rate limit exceeded") as exc,
+        ):
+            await AntigravityProvider().execute(_agent(), {}, "x" * 70_000)
+        assert exc.value.is_retryable
+        assert proc.stdin.closed
+
+    async def test_final_result_precedence_and_no_cumulative_duplicate(
+        self, cli_stub: Path
+    ) -> None:
+        events = _std_events("authoritative")
+        step = events[2]["step_update"]
+        step["state"] = "ACTIVE"
+        step["text_delta"] = "streamed"
+        events.insert(
+            3,
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 1,
+                    "step_type": "agent_response",
+                    "state": "DONE",
+                    "text": "streamed",
+                },
+            },
+        )
+        messages: list[str] = []
+
+        def callback(kind: str, data: dict[str, Any]) -> None:
+            if kind == "agent_message":
+                messages.append(data["content"])
+
+        recorder = _SubprocessRecorder([_FakeProcess(events)])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            output = await AntigravityProvider().execute(
+                _agent(), {}, "Prompt.", event_callback=callback
+            )
+        assert output.raw_response == "authoritative"
+        assert messages == ["streamed"]
+
+    async def test_recovery_includes_invalid_structured_payload(self, cli_stub: Path) -> None:
+        recorder = _SubprocessRecorder(
+            [
+                _FakeProcess(_std_events("", structured_output={"wrong": "value"})),
+                _FakeProcess(_std_events("", structured_output={"answer": "ok"})),
+            ]
+        )
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            output = await AntigravityProvider().execute(
+                _agent(output={"answer": OutputField(type="string")}), {}, "Prompt."
+            )
+        assert output.content == {"answer": "ok"}
+        assert any('"wrong": "value"' in arg for arg in recorder.calls[1]["cmd"])
+
+    async def test_parallel_tools_wait_for_all_completions(self, cli_stub: Path) -> None:
+        events = _std_events()
+        tools = [
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": index,
+                    "step_type": "tool",
+                    "state": state,
+                    "tool_name": name,
+                },
+            }
+            for index, state, name in [
+                (3, "ACTIVE", "read"),
+                (4, "ACTIVE", "search"),
+                (3, "DONE", "read"),
+                (4, "DONE", "search"),
+            ]
+        ]
+        events[2:2] = tools
+        emitted: list[tuple[str, dict[str, Any]]] = []
+        recorder = _SubprocessRecorder([_FakeProcess(events)])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            await AntigravityProvider().execute(
+                _agent(),
+                {},
+                "Prompt.",
+                event_callback=lambda kind, data: emitted.append((kind, data)),
+            )
+        awaiting = [
+            i
+            for i, (kind, data) in enumerate(emitted)
+            if kind == "agent_turn_start" and data["turn"] == "awaiting_model"
+        ]
+        completed = [i for i, (kind, _) in enumerate(emitted) if kind == "agent_tool_complete"]
+        assert len(awaiting) == 2
+        assert awaiting[-1] > completed[-1]
+
+    async def test_cli_discovery_preserves_symlink_and_rejects_nonexecutable(
+        self, cli_stub: Path, tmp_path: Path
+    ) -> None:
+        link = tmp_path / "agy-link"
+        link.symlink_to(cli_stub)
+        assert find_agy_cli(link) == str(link)
+        cli_stub.chmod(0o644)
+        assert find_agy_cli(link) is None
