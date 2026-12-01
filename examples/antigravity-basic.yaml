@@ -19,15 +19,21 @@
 workflow:
   name: antigravity-basic
   description: >
-    Explain a technical topic with Gemini via the Antigravity CLI subscription,
+    Explain a technical topic using a model from your Antigravity CLI subscription,
     then grade the explanation with a second agent using structured output and routing.
   version: "1.0.0"
   entry_point: explain
 
   runtime:
     provider: antigravity
-    default_model: gemini-3.8-flash
-    default_reasoning_effort: medium
+    # Keep one default_model active. Use an unsuffixed ID with the separate effort below.
+    # Run `agy models` to check availability. All four models support `low`;
+    # of these four, only Neon also supports `xhigh`.
+    default_model: gemini-4-neon         # Gemini 4 Neon
+    # default_model: gemini-4-carbon     # Gemini 4 Carbon
+    # default_model: claude-opus-5-5     # Claude Opus 5.5
+    # default_model: claude-sonnet-5-5   # Claude Sonnet 5.5
+    default_reasoning_effort: low
 
   input:
     topic:
