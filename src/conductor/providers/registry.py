@@ -137,6 +137,17 @@ class ProviderRegistry:
             self._checkpoint_state[provider_type] = {
                 "backend_settings": backend_settings(resolve_backend())
             }
+        if provider_type == "antigravity" and provider_type not in self._checkpoint_state:
+            from conductor.providers.antigravity_backend import (
+                backend_settings as agy_backend_settings,
+            )
+            from conductor.providers.antigravity_backend import (
+                resolve_backend as resolve_agy_backend,
+            )
+
+            self._checkpoint_state[provider_type] = {
+                "backend_settings": agy_backend_settings(resolve_agy_backend())
+            }
         checkpoint_kwargs: dict[str, Any] = {}
         if provider_type in self._checkpoint_state:
             checkpoint_kwargs["checkpoint_state"] = self._checkpoint_state[provider_type]

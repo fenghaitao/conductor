@@ -1,0 +1,93 @@
+# Google Antigravity CLI provider on CTH Gemini (`agy_cth` backend)
+#
+# Runs `agy` headlessly against the local `agent-providers` CTH Gemini gateway
+# by injecting `AGY_LLM_GATEWAY_*` into each `agy` subprocess, matching the
+# `agy_cth` launcher while keeping service keys out of checkpoints and logs.
+#
+# Pre-requisites:
+#   - `agy` installed and on PATH (or set ANTIGRAVITY_CLI_PATH)
+#   - Either the CTH service is already running (`cth/service/cth_service.sh`),
+#     OR set `AGENT_PROVIDERS_ROOT=/path/to/agent-providers` so Conductor can
+#     auto-start it on demand.
+#
+# Usage (run from the conductor root):
+#   export CONDUCTOR_ANTIGRAVITY_BACKEND=cth
+#   export AGENT_PROVIDERS_ROOT=/path/to/agent-providers   # optional if service already running
+#   conductor run examples/antigravity-cth.yaml \
+#     --input topic="How Conductor checkpoints workflows"
+#
+# Validation only (no CLI invocation or network calls required):
+#   conductor validate examples/antigravity-cth.yaml
+
+workflow:
+  name: antigravity-cth
+  description: >
+    Explain a technical topic using Gemini 4 Argon via the Antigravity CLI CTH
+    gateway backend, then review the explanation with Gemini 3.8 Flash.
+  version: "1.0.0"
+  entry_point: explain
+
+  runtime:
+    provider: antigravity
+    default_model: gemini-4-argon
+    default_reasoning_effort: high
+
+  input:
+    topic:
+      type: string
+      required: true
+      description: Topic to explain
+
+agents:
+  - name: explain
+    description: Produces a concise engineering explanation on CTH Gemini 4 Argon
+    tools: []
+    prompt: |
+      Explain the following clearly and concisely for a software engineer:
+
+      {{ workflow.input.topic }}
+
+      Keep the explanation under 150 words.
+    output:
+      explanation:
+        type: string
+        description: Concise technical explanation
+      key_takeaway:
+        type: string
+        description: One-sentence summary takeaway
+    routes:
+      - to: review
+
+  - name: review
+    description: Reviews the explanation using CTH Gemini 3.8 Flash
+    model: gemini-3.8-flash
+    reasoning:
+      effort: low
+    tools: []
+    prompt: |
+      Review this explanation for technical accuracy and clarity:
+
+      Explanation:
+      {{ explain.output.explanation }}
+
+      Key takeaway:
+      {{ explain.output.key_takeaway }}
+
+      Score it from 0 to 10 and return a verdict of "ship" or "revise".
+    output:
+      score:
+        type: number
+        description: Quality score from 0 to 10
+      verdict:
+        type: string
+        enum: ["ship", "revise"]
+        description: Whether the explanation is ready
+    routes:
+      - to: $end
+
+output:
+  topic: "{{ workflow.input.topic }}"
+  explanation: "{{ explain.output.explanation }}"
+  key_takeaway: "{{ explain.output.key_takeaway }}"
+  score: "{{ review.output.score }}"
+  verdict: "{{ review.output.verdict }}"

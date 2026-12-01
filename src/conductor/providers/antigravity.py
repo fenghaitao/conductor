@@ -19,6 +19,7 @@ import signal
 import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -37,6 +38,20 @@ from conductor.providers._schema import (
     build_json_schema_properties,
     build_prompt_schema_properties,
 )
+from conductor.providers.antigravity_backend import (
+    AGENT_PROVIDERS_ROOT_ENV,
+    NATIVE_DEFAULT_MODEL,
+    backend_environment,
+    backend_label,
+    backend_settings,
+    default_effort,
+    default_model,
+    ensure_cth_service_ready,
+    resolve_backend,
+    split_model_effort_suffix,
+    supported_efforts,
+    validate_saved_settings,
+)
 from conductor.providers.base import AgentOutput, AgentProvider, EventCallback
 from conductor.providers.capabilities import ProviderCapabilities
 from conductor.providers.reasoning import ReasoningEffort, resolve_reasoning_effort
@@ -46,7 +61,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MODEL: Final[str] = "gemini-3.8-flash"
+_DEFAULT_MODEL: Final[str] = NATIVE_DEFAULT_MODEL
 _CLI_ENV_VAR: Final[str] = "ANTIGRAVITY_CLI_PATH"
 _NOTOOLS_AGENT_NAME: Final[str] = "conductor-notools"
 _MAX_SCHEMA_DEPTH: Final[int] = 10
@@ -233,9 +248,43 @@ def _write_notools_agent_dir(
     (agents_dir / f"{_NOTOOLS_AGENT_NAME}.md").write_text(content, encoding="utf-8")
 
 
-def _classify_cli_error_suggestion(detail: str) -> str:
+def _classify_cli_error_suggestion(detail: str, *, backend: str = "native") -> str:
     """Return an actionable operator hint for a failed ``agy`` invocation."""
     lower = detail.lower()
+    if backend == "cth":
+        if any(
+            k in lower
+            for k in (
+                "not signed in",
+                "sign in",
+                "authentication",
+                "unauthenticated",
+                "api key",
+                "unauthorized",
+                "connection refused",
+                "401",
+                "403",
+            )
+        ):
+            return (
+                "Verify that the CTH gateway is running (`cth/service/cth_service.sh --status`) "
+                "and that CTH_SERVICE_KEY / CTH_SERVICE_KEY_FILE matches the running service."
+            )
+        if "unknown model" in lower or "available models" in lower or "--model" in lower:
+            return (
+                "CTH Gemini defaults to `gemini-4-argon` and `gemini-3.8-flash` "
+                "(override with CTH_AGY_MODELS). Check `default_model` / `model`."
+            )
+        if "effort" in lower or "thinking" in lower:
+            return (
+                "CTH Gemini supports `low`, `medium`, and `high` effort (not `xhigh`), "
+                "and suffixed model IDs cannot be combined with a conflicting `--effort`."
+            )
+        return (
+            "Verify that the CTH service is healthy (`cth/service/cth_service.sh --status`) "
+            "and check ~/.local/state/agent-providers/cth/ logs."
+        )
+
     if any(
         k in lower
         for k in ("not signed in", "sign in", "authentication", "unauthenticated", "api key")
@@ -319,6 +368,8 @@ class AntigravityProvider(AgentProvider):
         # ``conversation_id`` is captured from the initial ``init`` event and
         # reattached via ``agy --conversation <id>`` on ``conductor resume``
         # for tool-enabled agents only; toolless steps restart without a session ID.
+        # Public backend routing (``native`` vs ``cth``) is checkpointed under
+        # ``provider_state.antigravity`` so resumed sessions stay on the same gateway.
         checkpoint_resume=True,
         # Token counts (input, output, cache_read, total) come from ``result.usage``.
         usage_tracking=True,
@@ -335,6 +386,8 @@ class AntigravityProvider(AgentProvider):
         max_session_seconds: float | None = None,
         default_reasoning_effort: ReasoningEffort | None = None,
         cli_path: str | Path | None = None,
+        backend: str | None = None,
+        checkpoint_state: dict[str, Any] | None = None,
         **_ignored: Any,
     ) -> None:
         """Initialize the Antigravity CLI provider.
@@ -347,10 +400,15 @@ class AntigravityProvider(AgentProvider):
             max_session_seconds: Default wall-clock session timeout in seconds.
             default_reasoning_effort: Workflow-wide default reasoning effort.
             cli_path: Optional explicit path to the ``agy`` binary.
+            backend: Explicit ``native`` or ``cth`` backend. When omitted, uses
+                ``CONDUCTOR_ANTIGRAVITY_BACKEND`` (default ``native``).
+            checkpoint_state: Saved public backend settings restored before
+                connection validation or execution on checkpoint resume.
             **_ignored: Unused runtime kwargs accepted for factory uniformity.
 
         Raises:
-            ProviderError: If non-empty ``mcp_servers`` are supplied.
+            ProviderError: If non-empty ``mcp_servers`` are supplied, the
+                requested backend is unknown, or checkpoint settings conflict.
         """
         if mcp_servers:
             raise ProviderError(
@@ -362,13 +420,33 @@ class AntigravityProvider(AgentProvider):
                 ),
             )
 
-        self._default_model = model or _DEFAULT_MODEL
+        if checkpoint_state is not None:
+            saved_settings = checkpoint_state.get("backend_settings")
+            if saved_settings is None:
+                raise ProviderError("Antigravity checkpoint is missing public backend settings")
+            validated = validate_saved_settings(saved_settings)
+            self._backend = validated["backend"]
+            if backend is not None and resolve_backend(backend) != self._backend:
+                raise ProviderError("Requested Antigravity backend conflicts with the checkpoint")
+            self._backend_settings: dict[str, Any] = deepcopy(validated)
+        else:
+            self._backend = resolve_backend(backend)
+            self._backend_settings = backend_settings(self._backend)
+
+        self._label = backend_label(self._backend)
+        self._default_model = model or default_model(self._backend)
         self._max_session_seconds = max_session_seconds
         self._default_reasoning_effort = default_reasoning_effort
         self._cli_path = Path(cli_path) if cli_path is not None else None
 
+        self._backend_lock = asyncio.Lock()
+        self._cth_ready = False
         self._session_ids: dict[str, str] = {}
         self._resume_session_ids: dict[str, str] = {}
+
+    def get_checkpoint_state(self) -> dict[str, dict[str, Any]]:
+        """Persist public backend routing settings without any credentials."""
+        return {"antigravity": {"backend_settings": deepcopy(self._backend_settings)}}
 
     def get_session_ids(self) -> dict[str, str]:
         """Return checkpointable ``agy`` conversation IDs keyed by agent name."""
@@ -381,27 +459,63 @@ class AntigravityProvider(AgentProvider):
     async def close(self) -> None:
         """Clean up provider resources (each execution manages its own subprocess)."""
 
-    async def validate_connection(self) -> bool:
-        """Verify that the ``agy`` CLI binary is installed and locatable.
+    async def _ensure_cth_ready(self) -> None:
+        """Ensure the CTH gateway is running and reachable once per provider."""
+        if self._backend != "cth":
+            return
+        async with self._backend_lock:
+            if self._cth_ready:
+                return
+            updated = await asyncio.to_thread(ensure_cth_service_ready, self._backend_settings)
+            self._backend_settings = updated
+            self._cth_ready = True
 
-        Mirrors ``claude-agent-sdk``: performs a fast offline binary lookup
-        rather than spending subscription quota on a live inference call at
-        provider creation time. Authentication or model errors surface clearly
-        on the first ``execute()`` call.
+    async def _prepare_subprocess_env(self) -> dict[str, str] | None:
+        """Return the child subprocess environment for the active backend.
+
+        Returns ``None`` on ``native`` (inheriting the parent environment) and a
+        gateway-configured copy with ``AGY_LLM_GATEWAY_*`` on ``cth``.
+        """
+        if self._backend == "native":
+            return None
+
+        try:
+            return backend_environment(self._backend_settings)
+        except ProviderError:
+            if not self._cth_ready and (os.environ.get(AGENT_PROVIDERS_ROOT_ENV) or "").strip():
+                await self._ensure_cth_ready()
+                return backend_environment(self._backend_settings)
+            raise
+
+    async def validate_connection(self) -> bool:
+        """Verify that ``agy`` is locatable and (for ``cth``) the gateway is ready.
+
+        On ``native``, mirrors ``claude-agent-sdk`` with a fast offline binary
+        lookup rather than spending subscription quota at creation time. On
+        ``cth``, also confirms the local CTH gateway is healthy (auto-starting
+        it via ``AGENT_PROVIDERS_ROOT`` if configured).
 
         Returns:
-            ``True`` when the ``agy`` binary is found, ``False`` otherwise.
+            ``True`` when the ``agy`` binary is found (and gateway ready for
+            ``cth``), ``False`` if the ``agy`` binary is missing.
+
+        Raises:
+            ProviderError: On ``cth`` if the gateway cannot be reached or its
+                key cannot be read.
         """
         resolved = find_agy_cli(self._cli_path)
-        if resolved is not None:
-            return True
+        if resolved is None:
+            logger.warning(
+                "Antigravity CLI ('agy') not found on PATH, in ~/.local/bin/agy, or via %s. "
+                "Install `agy` and sign in with your subscription before running workflows.",
+                _CLI_ENV_VAR,
+            )
+            return False
 
-        logger.warning(
-            "Antigravity CLI ('agy') not found on PATH, in ~/.local/bin/agy, or via %s. "
-            "Install `agy` and sign in with your subscription before running workflows.",
-            _CLI_ENV_VAR,
-        )
-        return False
+        if self._backend == "cth":
+            await self._ensure_cth_ready()
+
+        return True
 
     def _require_cli_path(self) -> str:
         """Return the resolved ``agy`` path or raise :class:`ProviderError`."""
@@ -416,17 +530,66 @@ class AntigravityProvider(AgentProvider):
             ),
         )
 
-    def _resolve_effort(self, agent: AgentDef) -> str | None:
-        """Resolve and validate ``reasoning.effort`` for ``agent``."""
+    def _resolve_effort(self, agent: AgentDef, model_name: str) -> str | None:
+        """Resolve and validate ``reasoning.effort`` for ``agent`` and ``model_name``.
+
+        Handles effort-suffixed model IDs (e.g. ``gemini-4-argon-high``):
+        ``agy`` rejects ``--effort`` when the model ID already includes an
+        effort suffix, so this returns ``None`` for suffixed models while still
+        validating backend support and rejecting explicit agent-level conflicts.
+        """
+        allowed = supported_efforts(self._backend)
+        _, model_suffix = split_model_effort_suffix(model_name)
+
+        if model_suffix is not None:
+            if model_suffix not in allowed:
+                raise ValidationError(
+                    f"Agent '{agent.name}' model '{model_name}' requests reasoning effort "
+                    f"{model_suffix!r}, which the {self._label} backend does not support.",
+                    suggestion=f"Use one of: {', '.join(allowed)}.",
+                )
+            if agent.reasoning is not None and agent.reasoning.effort is not None:
+                explicit = str(agent.reasoning.effort)
+                if explicit not in _EFFORT_MAP:
+                    raise ValidationError(
+                        f"Agent '{agent.name}' requests reasoning effort {explicit!r}, "
+                        "which the antigravity provider does not recognise.",
+                        suggestion=f"Use one of: {', '.join(allowed)}.",
+                    )
+                if explicit not in allowed:
+                    raise ValidationError(
+                        f"Agent '{agent.name}' requests reasoning effort {explicit!r}, "
+                        f"which the {self._label} backend does not support.",
+                        suggestion=f"Use one of: {', '.join(allowed)}.",
+                    )
+                if explicit != model_suffix:
+                    raise ValidationError(
+                        f"Agent '{agent.name}' model '{model_name}' conflicts with "
+                        f"reasoning.effort={explicit!r}.",
+                        suggestion=(
+                            "Remove the effort suffix from `model` or align "
+                            "`reasoning.effort` with the model suffix."
+                        ),
+                    )
+            return None
+
         effort = resolve_reasoning_effort(agent, self._default_reasoning_effort)
         if effort is None:
-            return None
-        mapped = _EFFORT_MAP.get(str(effort))
+            return default_effort(self._backend)
+
+        effort_str = str(effort)
+        mapped = _EFFORT_MAP.get(effort_str)
         if mapped is None:
             raise ValidationError(
                 f"Agent '{agent.name}' requests reasoning effort {effort!r}, "
                 "which the antigravity provider does not recognise.",
-                suggestion="Use one of: low, medium, high, xhigh.",
+                suggestion=f"Use one of: {', '.join(allowed)}.",
+            )
+        if effort_str not in allowed:
+            raise ValidationError(
+                f"Agent '{agent.name}' requests reasoning effort {effort_str!r}, "
+                f"which the {self._label} backend does not support.",
+                suggestion=f"Use one of: {', '.join(allowed)}.",
             )
         return mapped
 
@@ -685,6 +848,7 @@ class AntigravityProvider(AgentProvider):
         deadline: float | None,
         interrupt_signal: asyncio.Event | None,
         event_callback: EventCallback | None,
+        subprocess_env: dict[str, str] | None = None,
         starting_turn_count: int = 0,
     ) -> _TurnOutcome:
         """Spawn ``agy`` for one turn and stream its NDJSON events."""
@@ -735,6 +899,7 @@ class AntigravityProvider(AgentProvider):
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=agent.working_dir or None,
+                    env=subprocess_env,
                     limit=_STREAM_LINE_LIMIT,
                 ),
                 agent_name=agent.name,
@@ -1040,7 +1205,9 @@ class AntigravityProvider(AgentProvider):
                             await self._terminate_process(proc)
                             raise ProviderError(
                                 f"Antigravity CLI failed for agent '{agent.name}': {err_detail}",
-                                suggestion=_classify_cli_error_suggestion(err_detail),
+                                suggestion=_classify_cli_error_suggestion(
+                                    err_detail, backend=self._backend
+                                ),
                                 is_retryable=_is_retryable_message(err_detail),
                             )
                         seen_result = True
@@ -1056,7 +1223,9 @@ class AntigravityProvider(AgentProvider):
                         await self._terminate_process(proc)
                         raise ProviderError(
                             f"Antigravity CLI error for agent '{agent.name}': {err_detail}",
-                            suggestion=_classify_cli_error_suggestion(err_detail),
+                            suggestion=_classify_cli_error_suggestion(
+                                err_detail, backend=self._backend
+                            ),
                             is_retryable=_is_retryable_message(err_detail),
                         )
 
@@ -1094,7 +1263,9 @@ class AntigravityProvider(AgentProvider):
                         raise ProviderError(
                             f"Antigravity CLI did not complete successfully for agent "
                             f"'{agent.name}' (exit code {proc.returncode}): {detail}",
-                            suggestion=_classify_cli_error_suggestion(detail),
+                            suggestion=_classify_cli_error_suggestion(
+                                detail, backend=self._backend
+                            ),
                             is_retryable=_is_retryable_message(detail),
                         )
 
@@ -1147,6 +1318,7 @@ class AntigravityProvider(AgentProvider):
         event_callback: EventCallback | None,
         interrupt_signal: asyncio.Event | None,
         initial_prompt: str,
+        subprocess_env: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any], str, _UsageSnapshot, str | None, bool]:
         """Validate structured output, running in-session recovery turns on failure."""
         raw = outcome.final_text
@@ -1228,6 +1400,7 @@ class AntigravityProvider(AgentProvider):
                 deadline=deadline,
                 interrupt_signal=interrupt_signal,
                 event_callback=event_callback,
+                subprocess_env=subprocess_env,
                 starting_turn_count=turn_count,
             )
             total_usage = total_usage.add(retry_outcome.usage)
@@ -1275,7 +1448,8 @@ class AntigravityProvider(AgentProvider):
             ProviderError: On CLI errors, missing binary, timeouts, or unsupported tools.
             ValidationError: On invalid reasoning effort or schema mismatch after recovery.
         """
-        effort = self._resolve_effort(agent)
+        model_name = agent.model or self._default_model
+        effort = self._resolve_effort(agent, model_name)
         disable_tools = self._resolve_disable_tools(tools, agent)
 
         json_schema: dict[str, Any] | None = None
@@ -1285,7 +1459,7 @@ class AntigravityProvider(AgentProvider):
             prompt_schema = self._build_prompt_schema(agent.output)
 
         cli_path = self._require_cli_path()
-        model_name = agent.model or self._default_model
+        subprocess_env = await self._prepare_subprocess_env()
         resume_session_id = self._resume_session_ids.pop(agent.name, None)
         if disable_tools:
             # Never resume an unverified custom-agent conversation, including
@@ -1334,6 +1508,7 @@ class AntigravityProvider(AgentProvider):
                 deadline=deadline,
                 interrupt_signal=interrupt_signal,
                 event_callback=event_callback,
+                subprocess_env=subprocess_env,
             )
             content, final_raw, usage, session_id, partial = await self._resolve_content(
                 outcome,
@@ -1349,6 +1524,7 @@ class AntigravityProvider(AgentProvider):
                 event_callback=event_callback,
                 interrupt_signal=interrupt_signal,
                 initial_prompt=full_prompt,
+                subprocess_env=subprocess_env,
             )
         except (ProviderError, ValidationError):
             raise
@@ -1357,7 +1533,7 @@ class AntigravityProvider(AgentProvider):
         except Exception as exc:
             raise ProviderError(
                 f"Antigravity execution failed for agent '{agent.name}': {exc}",
-                suggestion=_classify_cli_error_suggestion(str(exc)),
+                suggestion=_classify_cli_error_suggestion(str(exc), backend=self._backend),
                 is_retryable=_is_retryable_message(str(exc)),
             ) from exc
 

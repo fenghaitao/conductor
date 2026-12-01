@@ -68,6 +68,54 @@ workflow:
   event so tool-enabled agents can reconnect via `agy --conversation <id>`.
   Agents with `tools: []` do not checkpoint conversation IDs and restart in a
   fresh isolated custom agent on workflow resume, preserving completed upstream
-  outputs without reusing potentially unrestricted conversations.
+  outputs without reusing potentially unrestricted conversations. Public backend
+  routing settings (`native` vs `cth`, gateway URL, models, key file path—never
+  credentials) are saved under `provider_state.antigravity` so resumed workflows
+  stay on the original backend even in a fresh shell.
 - **Sampling Controls**: `runtime.temperature` and `runtime.max_tokens` are
   rejected at provider creation because sampling is controlled by `agy`.
+
+## CTH Gemini (`agy_cth`) Backend
+
+To route `agy` through the local `agent-providers` CTH Gemini gateway (matching
+the `agy_cth` launcher), select the `cth` backend explicitly:
+
+```sh
+export CONDUCTOR_ANTIGRAVITY_BACKEND=cth
+# Optional if the CTH service is already running on this host:
+export AGENT_PROVIDERS_ROOT=/path/to/agent-providers
+conductor run examples/antigravity-cth.yaml --input topic="What is Conductor"
+```
+
+How `cth` routing works:
+
+- **Gateway discovery & auto-start**: Conductor connects to the running CTH
+  service discovered via `CTH_SERVICE_PORT` or the live PID record in
+  `$XDG_STATE_HOME/agent-providers/cth/service-<hostname>.pid` (default port
+  `4100`), reading the bearer key from `CTH_SERVICE_KEY`,
+  `CTH_SERVICE_KEY_FILE`, the PID record's `key_file`,
+  `$XDG_STATE_HOME/agent-providers/cth/service-key`, or
+  `$AGENT_PROVIDERS_ROOT/.cth-service-key`. If the gateway is not yet running
+  and `AGENT_PROVIDERS_ROOT` is set, Conductor starts `cth-service`
+  automatically via `agent-providers/launch.py` (sourcing `cth/cth_env.sh` in a
+  subshell).
+- **Subprocess environment**: Each `agy` subprocess receives
+  `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY`,
+  `AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai`, and `AGY_LLM_GATEWAY_MODELS` (with
+  stale inherited `AGY_LLM_GATEWAY_*` variables stripped). The service key is
+  never written to checkpoints, logs, or events.
+- **Models & Effort**: Defaults to `CTH_AGY_MODEL` or `gemini-4-argon`, and
+  exposes `gemini-4-argon-{low,medium,high}` and
+  `gemini-3.8-flash-{low,medium,high}` (override with `CTH_AGY_MODELS`). Bare
+  model IDs default to `--effort=high` (matching `agy_cth`), effort-suffixed
+  model IDs (such as `gemini-4-argon-low`) omit `--effort` so `agy` does not
+  reject the invocation, and `xhigh` is rejected with a `ValidationError`.
+- **Checkpoints**: Conversations created under `cth` are tied to the CTH
+  gateway; `provider_state.antigravity` persists the public CTH route so
+  `conductor resume` stays on CTH without needing `CONDUCTOR_ANTIGRAVITY_BACKEND`
+  re-exported in the shell.
+- **Wrapper fallback**: Pointing `ANTIGRAVITY_CLI_PATH` at `agy_cth.sh` also
+  works because suffixed model IDs omit conflicting `--effort` flags, though
+  `CONDUCTOR_ANTIGRAVITY_BACKEND=cth` is recommended because it invokes `agy`
+  directly without per-turn shell/Python wrapper overhead and preserves
+  checkpoint backend state.

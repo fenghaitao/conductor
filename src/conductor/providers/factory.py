@@ -253,6 +253,7 @@ async def create_provider(
                 model=default_model,
                 max_session_seconds=max_session_seconds,
                 default_reasoning_effort=default_reasoning_effort,
+                checkpoint_state=checkpoint_state,
             )
         case _:
             raise ProviderError(
