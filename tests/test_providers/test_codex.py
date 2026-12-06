@@ -12,6 +12,7 @@ the SDK.
 from __future__ import annotations
 
 import asyncio
+import itertools
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -485,6 +486,35 @@ class TestInterrupt:
         assert out.content == {"response": "partial"}
         assert out.partial is True
         assert thread.handles[0].interrupted is True
+
+
+class TestSessionLimit:
+    """An agent's ``max_session_seconds`` bounds its Codex turn, ahead of the provider's."""
+
+    async def test_agent_limit_interrupts_the_turn(
+        self, sdk_stub: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = CodexProvider()  # no provider-level limit
+        thread = _Thread(["late"])
+        provider._client = _Client(thread)
+        clock = itertools.count(0.0, 5.0)  # each reading 5 s later
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: next(clock))
+        with pytest.raises(ProviderError, match=r"max_session_seconds \(1\.0s\)"):
+            await _run(provider, _agent(max_session_seconds=1.0))
+        assert thread.handles[0].interrupted is True
+
+    async def test_agent_limit_overrides_the_provider_limit(
+        self, sdk_stub: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = CodexProvider(max_session_seconds=1.0)
+        thread = _Thread(["ok"])
+        provider._client = _Client(thread)
+        clock = itertools.count(0.0, 5.0)  # each reading 5 s later
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: next(clock))
+        out = await _run(provider, _agent(max_session_seconds=3600.0))
+        assert out.content == {"response": "ok"}
 
 
 class TestLifecycle:

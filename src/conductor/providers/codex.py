@@ -643,8 +643,12 @@ class CodexProvider(AgentProvider):
         event_callback: EventCallback | None,
         cwd: str | None = None,
         sandbox: Any = None,
+        max_session_seconds: float | None = None,
     ) -> _TurnOutcome:
         """Start one turn, then stream and collect it in a **single** pass.
+
+        ``max_session_seconds`` is the agent's own wall-clock limit; when it
+        is ``None`` the provider-level limit applies.
 
         The stream is consumed exactly once. ``AsyncTurnHandle.run()`` is
         deliberately not called afterwards: it opens ``stream()`` again, and a
@@ -685,11 +689,8 @@ class CodexProvider(AgentProvider):
             )
 
         loop = asyncio.get_running_loop()
-        deadline = (
-            loop.time() + self._max_session_seconds
-            if self._max_session_seconds is not None
-            else None
-        )
+        limit = self._max_session_seconds if max_session_seconds is None else max_session_seconds
+        deadline = loop.time() + limit if limit is not None else None
 
         items: list[Any] = []
         usage: Any = None
@@ -733,8 +734,7 @@ class CodexProvider(AgentProvider):
                 if deadline is not None and loop.time() > deadline:
                     await self._interrupt(handle)
                     raise ProviderError(
-                        "Codex turn exceeded max_session_seconds "
-                        f"({self._max_session_seconds}s) and was interrupted."
+                        f"Codex turn exceeded max_session_seconds ({limit}s) and was interrupted."
                     )
         except ProviderError:
             raise
@@ -842,6 +842,7 @@ class CodexProvider(AgentProvider):
             interrupt_signal=interrupt_signal,
             event_callback=event_callback,
             cwd=self._resolve_cwd(agent),
+            max_session_seconds=agent.max_session_seconds,
         )
 
         await self._verify_backend(thread, model)
@@ -1016,6 +1017,7 @@ class CodexProvider(AgentProvider):
                 interrupt_signal=None,
                 event_callback=event_callback,
                 cwd=self._resolve_cwd(agent),
+                max_session_seconds=agent.max_session_seconds,
             )
             if retry.interrupted or not retry.status.endswith("completed"):
                 message = getattr(retry.error, "message", None) or retry.status
