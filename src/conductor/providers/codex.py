@@ -242,7 +242,7 @@ class CodexProvider(AgentProvider):
         structured_output="prompt_injection",
         # ``AsyncTurnHandle.interrupt()`` cancels the in-flight turn.
         interrupt=True,
-        # No native wall-clock cap; enforced here between stream events.
+        # No native wall-clock cap; enforced by a local asyncio deadline.
         max_session_seconds=True,
         # Threads persist server-side and ``thread_resume`` reattaches to one,
         # so a checkpointed thread id genuinely continues its conversation.
@@ -270,8 +270,7 @@ class CodexProvider(AgentProvider):
 
         Args:
             model: Default model for every agent that does not name one.
-            max_session_seconds: Wall-clock cap enforced between stream
-                events.
+            max_session_seconds: Default wall-clock budget for agent turns.
             sandbox: Codex sandbox preset (``read-only`` /
                 ``workspace-write`` / ``full-access``). Defaults to Codex's
                 own configured default when omitted.
@@ -643,8 +642,13 @@ class CodexProvider(AgentProvider):
         event_callback: EventCallback | None,
         cwd: str | None = None,
         sandbox: Any = None,
+        max_session_seconds: float | None = None,
+        deadline: float | None = None,
     ) -> _TurnOutcome:
         """Start one turn, then stream and collect it in a **single** pass.
+
+        Agent execution passes a shared absolute ``deadline`` across turns.
+        Standalone turns (connection probes) use the provider's limit.
 
         The stream is consumed exactly once. ``AsyncTurnHandle.run()`` is
         deliberately not called afterwards: it opens ``stream()`` again, and a
@@ -669,79 +673,96 @@ class CodexProvider(AgentProvider):
         if cwd is not None:
             kwargs["cwd"] = cwd
 
-        await self._verify_backend(thread, model)
-        handle = await thread.turn(turn_input, **kwargs)
-        turn_id = getattr(handle, "id", None)
-        # The thread id is the rollout's id under CODEX_HOME/sessions. It is
-        # on every turn start, so a run killed mid-turn still names its
-        # transcript for session collection.
-        session_id = _thread_id(thread)
-
-        if event_callback is not None:
-            self._safe_emit(
-                event_callback,
-                "agent_turn_start",
-                {"turn": "awaiting_model", "session_id": session_id},
-            )
-
         loop = asyncio.get_running_loop()
-        deadline = (
-            loop.time() + self._max_session_seconds
-            if self._max_session_seconds is not None
-            else None
-        )
+        limit = self._max_session_seconds if max_session_seconds is None else max_session_seconds
+        if deadline is None and limit is not None:
+            deadline = loop.time() + limit
 
+        handle: Any = None
         items: list[Any] = []
         usage: Any = None
         completed: Any = None
         interrupted = False
+        timeout = asyncio.timeout_at(deadline)
 
         try:
-            async for notification in handle.stream():
-                payload = getattr(notification, "payload", notification)
-                name = type(payload).__name__
-                if (
-                    self._routed
-                    and name == "ModelReroutedNotification"
-                    and self._for_turn(payload, turn_id)
-                    and getattr(payload, "to_model", None) != model
-                ):
-                    await self._interrupt(handle)
-                    raise ProviderError(
-                        f"{self._label} model rerouted to {getattr(payload, 'to_model', None)!r}; "
-                        f"expected {model!r}. Refusing model fallback."
-                    )
-                if name == "ItemCompletedNotification" and self._for_turn(payload, turn_id):
-                    items.append(getattr(payload, "item", None))
-                elif name == "ThreadTokenUsageUpdatedNotification" and self._for_turn(
-                    payload, turn_id
-                ):
-                    usage = getattr(payload, "token_usage", None)
-                elif name == "TurnCompletedNotification":
-                    completed = getattr(payload, "turn", None)
+            # Do not dispatch another paid turn after the shared budget expires.
+            if deadline is not None and loop.time() >= deadline:
+                raise ProviderError(f"Codex session exceeded max_session_seconds ({limit}s).")
+            async with timeout:
+                await self._verify_backend(thread, model)
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError
+                handle = await thread.turn(turn_input, **kwargs)
+                turn_id = getattr(handle, "id", None)
+                # The thread id is the rollout's id under CODEX_HOME/sessions. It is
+                # on every turn start, so a run killed mid-turn still names its
+                # transcript for session collection.
+                session_id = _thread_id(thread)
 
-                self._dispatch_notification(notification, event_callback, session_id)
-
-                # Checked *after* collecting the notification, not before: an
-                # interrupt should keep the text that already arrived rather
-                # than discard the message it raced. This is the same
-                # "between messages" granularity claude-agent-sdk offers.
-                if interrupt_signal is not None and interrupt_signal.is_set():
-                    await self._interrupt(handle)
-                    interrupted = True
-                    break
-                if deadline is not None and loop.time() > deadline:
-                    await self._interrupt(handle)
-                    raise ProviderError(
-                        "Codex turn exceeded max_session_seconds "
-                        f"({self._max_session_seconds}s) and was interrupted."
+                if event_callback is not None:
+                    self._safe_emit(
+                        event_callback,
+                        "agent_turn_start",
+                        {"turn": "awaiting_model", "session_id": session_id},
                     )
+
+                async for notification in handle.stream():
+                    payload = getattr(notification, "payload", notification)
+                    name = type(payload).__name__
+                    if (
+                        self._routed
+                        and name == "ModelReroutedNotification"
+                        and self._for_turn(payload, turn_id)
+                        and getattr(payload, "to_model", None) != model
+                    ):
+                        await self._interrupt(handle)
+                        raise ProviderError(
+                            f"{self._label} model rerouted to "
+                            f"{getattr(payload, 'to_model', None)!r}; "
+                            f"expected {model!r}. Refusing model fallback."
+                        )
+                    if name == "ItemCompletedNotification" and self._for_turn(payload, turn_id):
+                        items.append(getattr(payload, "item", None))
+                    elif name == "ThreadTokenUsageUpdatedNotification" and self._for_turn(
+                        payload, turn_id
+                    ):
+                        usage = getattr(payload, "token_usage", None)
+                    elif name == "TurnCompletedNotification":
+                        completed = getattr(payload, "turn", None)
+
+                    self._dispatch_notification(notification, event_callback, session_id)
+
+                    # Checked *after* collecting the notification, not before: an
+                    # interrupt should keep the text that already arrived rather
+                    # than discard the message it raced. This is the same
+                    # "between messages" granularity claude-agent-sdk offers.
+                    if interrupt_signal is not None and interrupt_signal.is_set():
+                        await self._interrupt(handle)
+                        interrupted = True
+                        break
+
+                    # A buffered stream may yield without suspending the event loop.
+                    if deadline is not None and loop.time() >= deadline:
+                        raise TimeoutError
+
+                await self._verify_backend(thread, model)
+        except TimeoutError as exc:
+            if not timeout.expired() and (deadline is None or loop.time() < deadline):
+                raise ProviderError(f"Codex turn failed: {exc}") from exc
+            if handle is not None:
+                # Cancellation of the local stream alone does not stop the server.
+                try:
+                    async with asyncio.timeout(5.0):
+                        await self._interrupt(handle)
+                except TimeoutError:
+                    logger.warning("Codex turn interrupt timed out")
+            raise ProviderError(f"Codex session exceeded max_session_seconds ({limit}s).") from exc
         except ProviderError:
             raise
         except Exception as exc:
             raise ProviderError(f"Codex turn failed: {exc}") from exc
 
-        await self._verify_backend(thread, model)
         status = str(getattr(completed, "status", "") or "")
         return _TurnOutcome(
             final_response=_final_response_from_items(items),
@@ -832,6 +853,12 @@ class CodexProvider(AgentProvider):
 
         thread = await self._open_thread(client, agent, model)
         turn_input = self._build_turn_input(rendered_prompt)
+        limit = (
+            agent.max_session_seconds
+            if agent.max_session_seconds is not None
+            else self._max_session_seconds
+        )
+        deadline = asyncio.get_running_loop().time() + limit if limit is not None else None
 
         result = await self._run_turn(
             thread,
@@ -842,6 +869,8 @@ class CodexProvider(AgentProvider):
             interrupt_signal=interrupt_signal,
             event_callback=event_callback,
             cwd=self._resolve_cwd(agent),
+            max_session_seconds=limit,
+            deadline=deadline,
         )
 
         await self._verify_backend(thread, model)
@@ -865,6 +894,8 @@ class CodexProvider(AgentProvider):
             model=model,
             event_callback=event_callback,
             partial=interrupted,
+            deadline=deadline,
+            max_session_seconds=limit,
         )
 
         # ``ThreadTokenUsage`` nests ``total`` / ``last`` breakdowns, so
@@ -951,6 +982,8 @@ class CodexProvider(AgentProvider):
         model: str | None,
         event_callback: EventCallback | None,
         partial: bool,
+        deadline: float | None,
+        max_session_seconds: float | None,
     ) -> dict[str, Any]:
         """Parse and validate the final response, re-prompting on failure.
 
@@ -1016,6 +1049,8 @@ class CodexProvider(AgentProvider):
                 interrupt_signal=None,
                 event_callback=event_callback,
                 cwd=self._resolve_cwd(agent),
+                max_session_seconds=max_session_seconds,
+                deadline=deadline,
             )
             if retry.interrupted or not retry.status.endswith("completed"):
                 message = getattr(retry.error, "message", None) or retry.status
