@@ -12,7 +12,6 @@ the SDK.
 from __future__ import annotations
 
 import asyncio
-import itertools
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -489,32 +488,80 @@ class TestInterrupt:
 
 
 class TestSessionLimit:
-    """An agent's ``max_session_seconds`` bounds its Codex turn, ahead of the provider's."""
+    """A single Codex session budget covers all turns, including silent streams."""
 
-    async def test_agent_limit_interrupts_the_turn(
-        self, sdk_stub: None, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("agent_limit, provider_limit", [(0.05, None), (None, 0.05)])
+    async def test_silent_stream_is_interrupted(
+        self,
+        sdk_stub: None,
+        monkeypatch: pytest.MonkeyPatch,
+        agent_limit: float | None,
+        provider_limit: float | None,
     ) -> None:
-        provider = CodexProvider()  # no provider-level limit
+        provider = CodexProvider(max_session_seconds=provider_limit)
         thread = _Thread(["late"])
         provider._client = _Client(thread)
-        clock = itertools.count(0.0, 5.0)  # each reading 5 s later
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "time", lambda: next(clock))
-        with pytest.raises(ProviderError, match=r"max_session_seconds \(1\.0s\)"):
-            await _run(provider, _agent(max_session_seconds=1.0))
+        original_stream = _TurnHandle.stream
+
+        async def stalled_stream(handle: _TurnHandle):
+            await asyncio.Event().wait()
+            async for note in original_stream(handle):
+                yield note
+
+        monkeypatch.setattr(_TurnHandle, "stream", stalled_stream)
+        with pytest.raises(ProviderError, match=r"max_session_seconds \(0\.05s\)"):
+            await asyncio.wait_for(_run(provider, _agent(max_session_seconds=agent_limit)), 2.0)
         assert thread.handles[0].interrupted is True
 
     async def test_agent_limit_overrides_the_provider_limit(
         self, sdk_stub: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        provider = CodexProvider(max_session_seconds=1.0)
+        provider = CodexProvider(max_session_seconds=0.01)
         thread = _Thread(["ok"])
         provider._client = _Client(thread)
-        clock = itertools.count(0.0, 5.0)  # each reading 5 s later
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "time", lambda: next(clock))
-        out = await _run(provider, _agent(max_session_seconds=3600.0))
+        original_stream = _TurnHandle.stream
+
+        async def delayed_stream(handle: _TurnHandle):
+            await asyncio.sleep(0.05)
+            async for note in original_stream(handle):
+                yield note
+
+        monkeypatch.setattr(_TurnHandle, "stream", delayed_stream)
+        out = await _run(provider, _agent(max_session_seconds=10.0))
         assert out.content == {"response": "ok"}
+
+    async def test_recovery_reuses_session_deadline(self, sdk_stub: None) -> None:
+        provider = CodexProvider(max_session_seconds=20.0)
+        thread = _Thread(["invalid", "invalid again", '{"answer": "42"}'])
+        provider._client = _Client(thread)
+        agent = _agent(max_session_seconds=10.0, output={"answer": OutputField(type="string")})
+        with patch.object(provider, "_run_turn", wraps=provider._run_turn) as run_turn:
+            out = await _run(provider, agent)
+        assert out.content == {"answer": "42"}
+        assert run_turn.await_count == 3
+        calls = run_turn.await_args_list
+        deadline = calls[0].kwargs["deadline"]
+        assert deadline is not None
+        assert all(call.kwargs["deadline"] == deadline for call in calls)
+        assert all(call.kwargs["max_session_seconds"] == 10.0 for call in calls)
+
+    async def test_expired_budget_does_not_start_recovery(
+        self, sdk_stub: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider = CodexProvider()
+        thread = _Thread(["invalid", '{"answer": "42"}'])
+        provider._client = _Client(thread)
+        original = provider._resolve_content
+
+        async def expire_budget(*args: Any, **kwargs: Any):
+            kwargs["deadline"] = asyncio.get_running_loop().time() - 1.0
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(provider, "_resolve_content", expire_budget)
+        agent = _agent(max_session_seconds=10.0, output={"answer": OutputField(type="string")})
+        with pytest.raises(ProviderError, match="max_session_seconds"):
+            await _run(provider, agent)
+        assert len(thread.handles) == 1
 
 
 class TestLifecycle:
