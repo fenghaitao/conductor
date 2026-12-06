@@ -490,7 +490,8 @@ class TestInterrupt:
 class TestSessionLimit:
     """A single Codex session budget covers all turns, including silent streams."""
 
-    @pytest.mark.parametrize("agent_limit, provider_limit", [(0.05, None), (None, 0.05)])
+    # AgentDef requires at least 1 s; the provider-level value is not validated.
+    @pytest.mark.parametrize("agent_limit, provider_limit", [(1.0, None), (None, 0.05)])
     async def test_silent_stream_is_interrupted(
         self,
         sdk_stub: None,
@@ -509,8 +510,9 @@ class TestSessionLimit:
                 yield note
 
         monkeypatch.setattr(_TurnHandle, "stream", stalled_stream)
-        with pytest.raises(ProviderError, match=r"max_session_seconds \(0\.05s\)"):
-            await asyncio.wait_for(_run(provider, _agent(max_session_seconds=agent_limit)), 2.0)
+        limit = agent_limit if agent_limit is not None else provider_limit
+        with pytest.raises(ProviderError, match=rf"max_session_seconds \({limit}s\)"):
+            await asyncio.wait_for(_run(provider, _agent(max_session_seconds=agent_limit)), 5.0)
         assert thread.handles[0].interrupted is True
 
     async def test_agent_limit_overrides_the_provider_limit(
