@@ -389,7 +389,9 @@ class CodexProvider(AgentProvider):
             if self._client is not None:
                 return self._client
             config = (
-                CodexConfig()  # ty: ignore[call-non-callable]
+                CodexConfig(  # ty: ignore[call-non-callable]
+                    config_overrides=config_overrides(self._backend_settings),
+                )
                 if self._backend == "native"
                 else CodexConfig(  # ty: ignore[call-non-callable]
                     config_overrides=config_overrides(self._backend_settings),

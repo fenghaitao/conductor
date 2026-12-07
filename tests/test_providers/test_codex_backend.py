@@ -13,6 +13,7 @@ from conductor.exceptions import ProviderError
 from conductor.providers import codex as codex_mod
 from conductor.providers.codex import CodexProvider
 from conductor.providers.codex_backend import (
+    UNUSED_FEATURES,
     backend_environment,
     backend_settings,
     config_overrides,
@@ -45,6 +46,12 @@ def test_exact_overrides_and_default_key(catalog, monkeypatch):
         "model_providers.github_copilot.env_key": "COPILOT_PROXY_API_KEY",
         "model_catalog_json": str(catalog),
         "web_search": "disabled",
+        "features.apps": False,
+        "features.plugins": False,
+        "features.remote_plugin": False,
+        "features.browser_use": False,
+        "features.computer_use": False,
+        "features.image_generation": False,
     }
     assert backend_environment(settings)["COPILOT_PROXY_API_KEY"] == "sk-local-proxy"
     monkeypatch.setenv("COPILOT_PROXY_API_KEY", "private-test-value")
@@ -54,7 +61,9 @@ def test_exact_overrides_and_default_key(catalog, monkeypatch):
 
 def test_native_default_and_unknown_backend(catalog):
     assert CodexProvider()._backend == "native"
-    assert config_overrides(backend_settings("native")) == ()
+    assert config_overrides(backend_settings("native")) == tuple(
+        f"features.{name}=false" for name in UNUSED_FEATURES
+    )
     with pytest.raises(ProviderError, match="Unknown Codex backend"):
         CodexProvider(backend="copliot")
 
@@ -680,8 +689,13 @@ def test_cth_gemini_routes_to_the_service_bridge(agent_providers, monkeypatch):
         "model_providers.cth_gemini.env_key": "CTH_SERVICE_KEY",
         "model_catalog_json": str(agent_providers / "cth/codex/codex_cth_gemini_models.json"),
         "web_search": "disabled",
-        "features.unified_exec": False,
         "features.apps": False,
+        "features.plugins": False,
+        "features.remote_plugin": False,
+        "features.browser_use": False,
+        "features.computer_use": False,
+        "features.image_generation": False,
+        "features.unified_exec": False,
     }
     # The key comes from the service's key file unless given directly.
     assert backend_environment(settings)["CTH_SERVICE_KEY"] == "sk-cth-file-key"
@@ -749,3 +763,14 @@ def test_cth_checkpoint_state_round_trips(agent_providers):
     assert restored._model_provider == "cth_gemini"
     with pytest.raises(ProviderError, match="conflicts"):
         CodexProvider(backend="copilot", checkpoint_state=saved)
+
+
+def test_every_route_turns_off_features_workflow_agents_cannot_use(catalog, agent_providers):
+    # ChatGPT apps alone add about 137K tokens of connector tools to each request.
+    for backend in ("native", "copilot", "cth-gemini"):
+        overrides = dict(item.split("=", 1) for item in config_overrides(backend_settings(backend)))
+        assert overrides["features.apps"] == "false", backend
+        for name in ("plugins", "remote_plugin", "browser_use", "computer_use", "image_generation"):
+            assert overrides[f"features.{name}"] == "false", (backend, name)
+        for kept in ("goals", "shell_tool", "apply_patch", "view_image"):
+            assert f"features.{kept}" not in overrides, (backend, kept)

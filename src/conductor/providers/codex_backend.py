@@ -138,11 +138,30 @@ def backend_settings(backend: str, env: Mapping[str, str] | None = None) -> dict
     return settings
 
 
+# Codex features disabled for lightweight unattended workflow agents. Some
+# add tool definitions or instructions to every request; measured on codex
+# 0.163 with a one-line request on the Copilot route, input tokens fell from
+# 141,389 to 4,271 with apps and plugins disabled. apps (ChatGPT connectors)
+# accounts for about 137K; plugins add more skills after remote plugin sync.
+# Goals remain governed by normal Codex configuration. The other features
+# add nothing today and are off to prevent future tool overhead. Shell,
+# apply_patch and view_image are not overridden; CTH disables unified exec.
+UNUSED_FEATURES: dict[str, bool] = {
+    "apps": False,
+    "plugins": False,
+    "remote_plugin": False,
+    "browser_use": False,
+    "computer_use": False,
+    "image_generation": False,
+}
+
+
 def config_overrides(settings: dict) -> tuple[str, ...]:
     """Serialize the same TOML overrides as agent-providers/launch.py."""
     backend = settings["backend"]
+    features = {f"features.{name}": value for name, value in UNUSED_FEATURES.items()}
     if backend == "native":
-        return ()
+        return tuple(f"{key}={json.dumps(value)}" for key, value in features.items())
     provider = settings["model_provider"]
     prefix = f"model_providers.{provider}"
     values: dict[str, Any] = {
@@ -157,10 +176,9 @@ def config_overrides(settings: dict) -> tuple[str, ...]:
         values[f"{prefix}.env_key"] = CTH_SERVICE_KEY_ENV
     values["model_catalog_json"] = settings["model_catalog_json"]
     values["web_search"] = "disabled"
+    values.update(features)
     if backend == "cth-gemini":
         values["features.unified_exec"] = False
-        # ChatGPT apps connectors add hundreds of tool definitions per request.
-        values["features.apps"] = False
     return tuple(f"{key}={json.dumps(value)}" for key, value in values.items())
 
 
