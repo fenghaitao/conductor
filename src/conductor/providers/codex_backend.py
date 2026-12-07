@@ -157,10 +157,11 @@ def config_overrides(settings: dict) -> tuple[str, ...]:
         values[f"{prefix}.env_key"] = CTH_SERVICE_KEY_ENV
     values["model_catalog_json"] = settings["model_catalog_json"]
     values["web_search"] = "disabled"
+    # ChatGPT apps connectors add hundreds of tool definitions (about 138K
+    # tokens) to every request, and neither proxy route can use them.
+    values["features.apps"] = False
     if backend == "cth-gemini":
         values["features.unified_exec"] = False
-        # ChatGPT apps connectors add hundreds of tool definitions per request.
-        values["features.apps"] = False
     return tuple(f"{key}={json.dumps(value)}" for key, value in values.items())
 
 

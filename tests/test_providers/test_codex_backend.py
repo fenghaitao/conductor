@@ -45,6 +45,7 @@ def test_exact_overrides_and_default_key(catalog, monkeypatch):
         "model_providers.github_copilot.env_key": "COPILOT_PROXY_API_KEY",
         "model_catalog_json": str(catalog),
         "web_search": "disabled",
+        "features.apps": False,
     }
     assert backend_environment(settings)["COPILOT_PROXY_API_KEY"] == "sk-local-proxy"
     monkeypatch.setenv("COPILOT_PROXY_API_KEY", "private-test-value")
@@ -680,8 +681,8 @@ def test_cth_gemini_routes_to_the_service_bridge(agent_providers, monkeypatch):
         "model_providers.cth_gemini.env_key": "CTH_SERVICE_KEY",
         "model_catalog_json": str(agent_providers / "cth/codex/codex_cth_gemini_models.json"),
         "web_search": "disabled",
-        "features.unified_exec": False,
         "features.apps": False,
+        "features.unified_exec": False,
     }
     # The key comes from the service's key file unless given directly.
     assert backend_environment(settings)["CTH_SERVICE_KEY"] == "sk-cth-file-key"
