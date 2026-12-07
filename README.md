@@ -243,6 +243,8 @@ Requires the `claude` CLI to be installed and authenticated. Install the SDK: `u
 
 > **Note:** The `claude-agent-sdk` provider delegates tool and MCP server management to the `claude` CLI. Workflow-level `tools` and `runtime.mcp_servers` fields are ignored — configure these through your Claude Code settings instead.
 
+The provider starts the `claude` CLI with `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`, so a pause longer than five minutes (a long build or test run) does not rewrite the whole prompt cache, and `CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000`, so sessions on 1M-context models compact at 400K tokens instead of near 1M. Models with a smaller window keep their own limit. A value you export yourself takes precedence.
+
 **See also:** [Claude Documentation](docs/providers/claude.md) | [Provider Comparison](docs/providers/comparison.md) | [Migration Guide](docs/providers/migration.md)
 
 ### Using a Local / Custom LLM Endpoint (Ollama, vLLM, Azure OpenAI, ...)

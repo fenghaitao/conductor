@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -117,6 +118,31 @@ _TOOL_RESULT_PREVIEW_LEN: Final[int] = 500
 # ``claude-agent-sdk`` package; revalidate when bumping the upstream pin
 # in pyproject.toml.
 _DEFAULT_MODEL: Final[str] = "claude-sonnet-4-5"
+
+# Defaults for the ``claude`` CLI that the SDK spawns. A variable already set
+# in the environment wins, so users can still tune or turn off either one.
+#
+# - CLAUDE_CODE_PROMPT_CACHE_TTL: with API-key auth the CLI writes 5-minute
+#   prompt-cache entries, so any pause longer than that (a long build or
+#   simulation run through Bash) rewrites the whole context at the cache-write
+#   price. One-hour entries survive those pauses and cost a cheap cache read.
+# - CLAUDE_CODE_AUTO_COMPACT_WINDOW: on 1M-context models the CLI otherwise
+#   compacts only near 1M tokens, so every turn re-reads a context that can
+#   reach several hundred thousand tokens. 400K is the CLI's own compaction
+#   window for 1M models; a model with a smaller window keeps its own limit.
+_CLI_ENV_DEFAULTS: Final[dict[str, str]] = {
+    "CLAUDE_CODE_PROMPT_CACHE_TTL": "1h",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000",
+}
+
+
+def _cli_env_defaults() -> dict[str, str]:
+    """Return the CLI defaults the current environment does not already set.
+
+    ``ClaudeAgentOptions.env`` overrides the inherited environment, so only
+    unset keys are passed; an exported value, even an empty one, is kept.
+    """
+    return {key: value for key, value in _CLI_ENV_DEFAULTS.items() if key not in os.environ}
 
 
 class ClaudeAgentSdkProvider(AgentProvider):
@@ -287,6 +313,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
             tools=sdk_tools,
             cwd=agent.working_dir,
             resume=resume_session_id,
+            env=_cli_env_defaults(),
         )
 
         content_parts: list[str] = []
