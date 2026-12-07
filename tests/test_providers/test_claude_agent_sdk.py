@@ -578,6 +578,42 @@ class TestMessageDispatch:
         call_kwargs = options_mock.call_args[1]
         assert call_kwargs["system_prompt"] == "You are a helpful assistant"
 
+    @staticmethod
+    async def _captured_env() -> dict[str, str]:
+        options_mock = Mock()
+
+        async def fake_query(**kwargs):
+            yield _result(result="done")
+
+        with (
+            patch("conductor.providers.claude_agent_sdk.query", fake_query),
+            patch("conductor.providers.claude_agent_sdk.ClaudeAgentOptions", options_mock),
+        ):
+            provider = ClaudeAgentSdkProvider()
+            agent = AgentDef(name="test", prompt="hi")
+            await provider.execute(agent=agent, context={}, rendered_prompt="hi")
+
+        return options_mock.call_args[1]["env"]
+
+    @patch("conductor.providers.claude_agent_sdk.CLAUDE_AGENT_SDK_AVAILABLE", True)
+    async def test_cli_gets_cache_ttl_and_compact_window_defaults(self, monkeypatch) -> None:
+        monkeypatch.delenv("CLAUDE_CODE_PROMPT_CACHE_TTL", raising=False)
+        monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+
+        assert await self._captured_env() == {
+            "CLAUDE_CODE_PROMPT_CACHE_TTL": "1h",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000",
+        }
+
+    @patch("conductor.providers.claude_agent_sdk.CLAUDE_AGENT_SDK_AVAILABLE", True)
+    async def test_exported_cli_settings_win_over_defaults(self, monkeypatch) -> None:
+        # The SDK lets ``options.env`` override the inherited environment, so
+        # an exported value (even an empty one) must not be passed again.
+        monkeypatch.setenv("CLAUDE_CODE_PROMPT_CACHE_TTL", "")
+        monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "250000")
+
+        assert await self._captured_env() == {}
+
 
 class TestToolResolution:
     """Coverage for the per-agent ``tools:`` allowlist security boundary (#241 / A1)."""
