@@ -138,11 +138,31 @@ def backend_settings(backend: str, env: Mapping[str, str] | None = None) -> dict
     return settings
 
 
+# Codex features that unattended workflow agents cannot use. Some add tool
+# definitions or instructions to every request; measured on codex 0.163 with
+# a one-line request on the Copilot route, input tokens fell from 141,389 to
+# 3,724 with these off. apps (ChatGPT connectors) is about 137K of that;
+# plugins add 0.5K-2.9K of plugin skills, more once the remote plugin sync
+# finishes; goals add about 0.5K. The rest add nothing today and are off so a
+# later Codex cannot add their tools to workflow requests. Shell, unified
+# exec, apply_patch and view_image stay on.
+UNUSED_FEATURES: dict[str, bool] = {
+    "apps": False,
+    "plugins": False,
+    "remote_plugin": False,
+    "goals": False,
+    "browser_use": False,
+    "computer_use": False,
+    "image_generation": False,
+}
+
+
 def config_overrides(settings: dict) -> tuple[str, ...]:
     """Serialize the same TOML overrides as agent-providers/launch.py."""
     backend = settings["backend"]
+    features = {f"features.{name}": value for name, value in UNUSED_FEATURES.items()}
     if backend == "native":
-        return ()
+        return tuple(f"{key}={json.dumps(value)}" for key, value in features.items())
     provider = settings["model_provider"]
     prefix = f"model_providers.{provider}"
     values: dict[str, Any] = {
@@ -157,9 +177,7 @@ def config_overrides(settings: dict) -> tuple[str, ...]:
         values[f"{prefix}.env_key"] = CTH_SERVICE_KEY_ENV
     values["model_catalog_json"] = settings["model_catalog_json"]
     values["web_search"] = "disabled"
-    # ChatGPT apps connectors add hundreds of tool definitions (about 138K
-    # tokens) to every request, and neither proxy route can use them.
-    values["features.apps"] = False
+    values.update(features)
     if backend == "cth-gemini":
         values["features.unified_exec"] = False
     return tuple(f"{key}={json.dumps(value)}" for key, value in values.items())

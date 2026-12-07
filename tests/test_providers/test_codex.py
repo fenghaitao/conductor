@@ -570,13 +570,16 @@ class TestLifecycle:
     async def test_client_started_once(self, sdk_stub: None) -> None:
         provider = CodexProvider()
         client = _Client(_Thread([]))
+        configs: list[dict] = []
         with (
             patch.object(codex_mod, "AsyncCodex", lambda _cfg: client),
-            patch.object(codex_mod, "CodexConfig", lambda: None),
+            patch.object(codex_mod, "CodexConfig", lambda **kwargs: configs.append(kwargs)),
         ):
             await provider._ensure_client()
             await provider._ensure_client()
         assert client.start_calls == 1
+        # The native route also turns off features workflow agents cannot use.
+        assert "features.apps=false" in configs[0]["config_overrides"]
 
     async def test_close_is_idempotent(self, sdk_stub: None) -> None:
         provider = CodexProvider()
