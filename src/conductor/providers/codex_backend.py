@@ -138,19 +138,18 @@ def backend_settings(backend: str, env: Mapping[str, str] | None = None) -> dict
     return settings
 
 
-# Codex features that unattended workflow agents cannot use. Some add tool
-# definitions or instructions to every request; measured on codex 0.163 with
-# a one-line request on the Copilot route, input tokens fell from 141,389 to
-# 3,724 with these off. apps (ChatGPT connectors) is about 137K of that;
-# plugins add 0.5K-2.9K of plugin skills, more once the remote plugin sync
-# finishes; goals add about 0.5K. The rest add nothing today and are off so a
-# later Codex cannot add their tools to workflow requests. Shell, unified
-# exec, apply_patch and view_image stay on.
+# Codex features disabled for lightweight unattended workflow agents. Some
+# add tool definitions or instructions to every request; measured on codex
+# 0.163 with a one-line request on the Copilot route, input tokens fell from
+# 141,389 to 4,271 with apps and plugins disabled. apps (ChatGPT connectors)
+# accounts for about 137K; plugins add more skills after remote plugin sync.
+# Goals remain governed by normal Codex configuration. The other features
+# add nothing today and are off to prevent future tool overhead. Shell,
+# apply_patch and view_image are not overridden; CTH disables unified exec.
 UNUSED_FEATURES: dict[str, bool] = {
     "apps": False,
     "plugins": False,
     "remote_plugin": False,
-    "goals": False,
     "browser_use": False,
     "computer_use": False,
     "image_generation": False,

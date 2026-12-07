@@ -49,7 +49,6 @@ def test_exact_overrides_and_default_key(catalog, monkeypatch):
         "features.apps": False,
         "features.plugins": False,
         "features.remote_plugin": False,
-        "features.goals": False,
         "features.browser_use": False,
         "features.computer_use": False,
         "features.image_generation": False,
@@ -693,7 +692,6 @@ def test_cth_gemini_routes_to_the_service_bridge(agent_providers, monkeypatch):
         "features.apps": False,
         "features.plugins": False,
         "features.remote_plugin": False,
-        "features.goals": False,
         "features.browser_use": False,
         "features.computer_use": False,
         "features.image_generation": False,
@@ -772,7 +770,7 @@ def test_every_route_turns_off_features_workflow_agents_cannot_use(catalog, agen
     for backend in ("native", "copilot", "cth-gemini"):
         overrides = dict(item.split("=", 1) for item in config_overrides(backend_settings(backend)))
         assert overrides["features.apps"] == "false", backend
-        for name in ("plugins", "remote_plugin", "goals"):
+        for name in ("plugins", "remote_plugin", "browser_use", "computer_use", "image_generation"):
             assert overrides[f"features.{name}"] == "false", (backend, name)
-        for kept in ("shell_tool", "apply_patch", "view_image"):
+        for kept in ("goals", "shell_tool", "apply_patch", "view_image"):
             assert f"features.{kept}" not in overrides, (backend, kept)
