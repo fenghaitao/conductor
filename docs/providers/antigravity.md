@@ -50,6 +50,15 @@ workflow:
   (`tools: []`, `inheritCustomizations: false`) that disables all built-in and
   MCP tools. Non-empty `tools:` allowlists are rejected because workflow tool
   names do not map 1:1 to `agy` tool IDs.
+- **Offline Mode**: Set `CONDUCTOR_ANTIGRAVITY_OFFLINE=1` to keep tool-enabled
+  agents off the network. Each `agy` turn then gets `--add-dir` on a temporary
+  folder whose `.agents/hooks.json` registers a `PreToolUse` hook. The hook
+  denies `search_web`, `read_url_content`, the browser tools, MCP tool calls,
+  and `run_command` invocations of `gh`, `curl`, `wget`, `ssh`, `scp`, `rsync`,
+  network `git` subcommands (`fetch`, `pull`, `clone`, `ls-remote`, `push`,
+  `remote`), or any command line containing a URL. File tools and other shell
+  commands stay on. The setting is saved in `provider_state.antigravity`, so a
+  resumed run stays offline. The person's own `agy` settings are not changed.
 - **Working Directory**: Agent `working_dir` is passed as the `agy` subprocess
   working directory (`cwd`).
 - **MCP Servers**: Like `claude-agent-sdk` and `codex`, MCP servers are managed
