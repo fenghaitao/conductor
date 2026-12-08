@@ -59,6 +59,14 @@ workflow:
   `remote`), or any command line containing a URL. File tools and other shell
   commands stay on. The setting is saved in `provider_state.antigravity`, so a
   resumed run stays offline. The person's own `agy` settings are not changed.
+- **Deny Paths**: Set `CONDUCTOR_ANTIGRAVITY_DENY_PATHS` to a JSON array of
+  regular expressions to keep tool-enabled agents out of locations a workflow
+  must not read (for example reference answers next to the inputs). The same
+  run-scoped hook then denies any tool call whose path, directory, file, cwd,
+  command, target, search or URL argument matches one of them, and tells the
+  agent only the pattern's number. Invalid JSON or regular expressions fail at
+  provider creation. The list is saved in `provider_state.antigravity`, so a
+  resumed run keeps it.
 - **Working Directory**: Agent `working_dir` is passed as the `agy` subprocess
   working directory (`cwd`).
 - **MCP Servers**: Like `claude-agent-sdk` and `codex`, MCP servers are managed
