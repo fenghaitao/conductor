@@ -508,6 +508,53 @@ class TestConfigurationAndCapabilities:
         )
         assert decide("search_web", {"query": "x"})["decision"] == "allow"
 
+    async def test_allow_commands_exempt_only_exact_lines_from_network_check(
+        self, cli_stub: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_OFFLINE", "1")
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_DENY_PATHS", json.dumps([r"secret-docs"]))
+        follow = r"/run/py /run/tool\.py follow --origin '?https://docs\.example/[^\s']*'?"
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_ALLOW_COMMANDS", json.dumps([follow]))
+        recorder = _SubprocessRecorder([_FakeProcess(_std_events("ok"))])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider()
+            await provider.execute(_agent(), {}, "prompt")
+        call = recorder.calls[0]
+        assert provider.get_checkpoint_state()["antigravity"]["allow_commands"] == [follow]
+
+        def decide(command: str) -> str:
+            payload = json.dumps(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
+            )
+            proc = subprocess.run(
+                [sys.executable, "-I", str(call["offline_script"])],
+                input=payload,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return json.loads(proc.stdout)["decision"]
+
+        assert (
+            decide("/run/py /run/tool.py follow --origin 'https://docs.example/a?b=1'") == "allow"
+        )
+        assert decide("/run/py /run/tool.py follow --origin https://docs.example/a") == "allow"
+        assert decide("/run/py /run/tool.py follow --origin https://other.example/a") == "deny"
+        assert (
+            decide("/run/py /run/tool.py follow --origin https://docs.example/a; curl x") == "deny"
+        )
+        assert decide("/run/py /run/tool.py follow --origin https://docs.example/a && ls") == "deny"
+        assert (
+            decide("/run/py /run/tool.py follow --origin https://docs.example/a > /tmp/o") == "deny"
+        )
+        assert decide("/run/py /run/tool.py follow --origin 'https://docs.example/$(id)'") == "deny"
+        assert decide("/run/py /run/tool.py follow --origin https://docs.example/`id`") == "deny"
+        assert (
+            decide("/run/py /run/tool.py follow --origin https://docs.example/secret-docs")
+            == "deny"
+        )
+        assert decide("curl https://docs.example/a") == "deny"
+
     async def test_deny_paths_env_rejects_invalid_values(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -519,6 +566,18 @@ class TestConfigurationAndCapabilities:
             AntigravityProvider()
         monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_DENY_PATHS", json.dumps("a"))
         with pytest.raises(ProviderError, match="JSON array"):
+            AntigravityProvider()
+
+    async def test_allow_commands_survive_checkpoint_resume_and_validate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONDUCTOR_ANTIGRAVITY_ALLOW_COMMANDS", raising=False)
+        restored = AntigravityProvider(
+            checkpoint_state={"backend_settings": {"backend": "native"}, "allow_commands": ["a b"]}
+        )
+        assert restored.get_checkpoint_state()["antigravity"]["allow_commands"] == ["a b"]
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_ALLOW_COMMANDS", json.dumps(["(bad"]))
+        with pytest.raises(ProviderError, match="invalid regular expression"):
             AntigravityProvider()
 
     async def test_deny_paths_survive_checkpoint_resume_without_env(
