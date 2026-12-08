@@ -555,6 +555,49 @@ class TestConfigurationAndCapabilities:
         )
         assert decide("curl https://docs.example/a") == "deny"
 
+    async def test_guard_log_records_each_checked_call_in_full(
+        self, cli_stub: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        log = tmp_path / "guard.jsonl"
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_OFFLINE", "1")
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_DENY_PATHS", json.dumps(["a/secret", "b/secret"]))
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_GUARD_LOG", str(log))
+        recorder = _SubprocessRecorder([_FakeProcess(_std_events("ok"))])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider()
+            await provider.execute(_agent(), {}, "prompt")
+        call = recorder.calls[0]
+        assert provider.get_checkpoint_state()["antigravity"]["guard_log"] == str(log)
+
+        long_path = "/x/" + "d" * 1500 + "/b/secret/f.md"
+        for name, args in (
+            ("read_file", {"Path": "/ok/f.md"}),
+            ("read_file", {"Path": long_path}),
+            ("search_web", {"query": "q"}),
+            ("write_file", {"Path": "/ok/out.md", "Content": "a/secret"}),
+        ):
+            subprocess.run(
+                [sys.executable, "-I", str(call["offline_script"])],
+                input=json.dumps({"toolCall": {"name": name, "args": args}}),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        assert [(r["tool"], r["decision"], r["kind"]) for r in records] == [
+            ("read_file", "allow", ""),
+            ("read_file", "deny", "deny-path:2"),
+            ("search_web", "deny", "network"),
+            ("write_file", "allow", ""),
+        ]
+        assert records[1]["values"] == [long_path]
+        assert records[3]["values"] == ["/ok/out.md"]
+
+        restored = AntigravityProvider(
+            checkpoint_state=provider.get_checkpoint_state()["antigravity"]
+        )
+        assert restored.get_checkpoint_state()["antigravity"]["guard_log"] == str(log)
+
     async def test_deny_paths_env_rejects_invalid_values(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

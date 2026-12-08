@@ -73,6 +73,11 @@ workflow:
   whole line matches one of them and it holds no shell operator, redirection,
   backtick or `$(`/`${` substitution anywhere. Deny paths still apply. Saved in
   `provider_state.antigravity` like the other guards.
+- **Guard Log**: Set `CONDUCTOR_ANTIGRAVITY_GUARD_LOG` to a file path to have
+  the hook append one JSON line per checked tool call: the tool, its
+  path-like arguments in full (not file contents), the decision, and the rule
+  that decided (`deny-path:<n>`, `network`, `allowed-command`, or empty). The
+  event log may shorten long tool arguments, so audits should read this file.
 - **Working Directory**: Agent `working_dir` is passed as the `agy` subprocess
   working directory (`cwd`).
 - **MCP Servers**: Like `claude-agent-sdk` and `codex`, MCP servers are managed
