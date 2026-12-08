@@ -154,9 +154,10 @@ class _SubprocessRecorder:
                 hooks_file = Path(arg.removeprefix("--add-dir=")) / ".agents" / "hooks.json"
                 if hooks_file.is_file():
                     offline_hooks = json.loads(hooks_file.read_text(encoding="utf-8"))
-                    script = hooks_file.parent / "conductor_offline_hook.py"
-                    offline_script = Path(tempfile.mkdtemp()) / script.name
-                    offline_script.write_text(script.read_text(encoding="utf-8"))
+                    copy = Path(tempfile.mkdtemp())
+                    for name in ("conductor_guard_hook.py", "conductor_guard.json"):
+                        (copy / name).write_text((hooks_file.parent / name).read_text())
+                    offline_script = copy / "conductor_guard_hook.py"
 
         self.calls.append(
             {
@@ -399,7 +400,7 @@ class TestConfigurationAndCapabilities:
         assert any(a.startswith("--add-dir=") for a in call["cmd"])
         hooks = call["offline_hooks"]
         assert hooks is not None
-        (group,) = hooks["conductor-offline"]["PreToolUse"]
+        (group,) = hooks["conductor-guard"]["PreToolUse"]
         assert "search_web" in group["matcher"]
         assert "run_command" in group["matcher"]
         assert provider.get_checkpoint_state()["antigravity"]["offline"] is True
@@ -450,6 +451,84 @@ class TestConfigurationAndCapabilities:
             await provider.execute(_agent(tools=[]), {}, "prompt", tools=[])
         assert recorder.calls[0]["offline_hooks"] is None
         assert recorder.calls[0]["notools_md"] is not None
+
+    async def test_deny_paths_env_denies_matching_tool_arguments(
+        self, cli_stub: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONDUCTOR_ANTIGRAVITY_OFFLINE", raising=False)
+        monkeypatch.setenv(
+            "CONDUCTOR_ANTIGRAVITY_DENY_PATHS",
+            json.dumps([r"(^|/)registered-docs(/|$)", r"\bgolden-branch\b"]),
+        )
+        recorder = _SubprocessRecorder([_FakeProcess(_std_events("ok"))])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider()
+            await provider.execute(_agent(), {}, "prompt")
+
+        call = recorder.calls[0]
+        (group,) = call["offline_hooks"]["conductor-guard"]["PreToolUse"]
+        assert group["matcher"] == ".*"
+        assert provider.get_checkpoint_state()["antigravity"]["deny_paths"] == [
+            r"(^|/)registered-docs(/|$)",
+            r"\bgolden-branch\b",
+        ]
+        assert "offline" not in provider.get_checkpoint_state()["antigravity"]
+
+        def decide(name: str, args: dict[str, Any]) -> dict[str, str]:
+            payload = json.dumps({"toolCall": {"name": name, "args": args}})
+            proc = subprocess.run(
+                [sys.executable, "-I", str(call["offline_script"])],
+                input=payload,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return json.loads(proc.stdout)
+
+        denied = decide("read_file", {"Path": "/x/specs/registered-docs/a.md"})
+        assert denied["decision"] == "deny"
+        assert "deny pattern 1" in denied["reason"]
+        assert "registered-docs" not in denied["reason"]
+        assert decide("list_dir", {"DirectoryPath": "specs/registered-docs"})["decision"] == "deny"
+        assert (
+            decide("run_command", {"CommandLine": "ls", "Cwd": "/x/registered-docs"})["decision"]
+            == "deny"
+        )
+        assert (
+            decide("run_command", {"CommandLine": "git show golden-branch:a.md"})["decision"]
+            == "deny"
+        )
+        assert (
+            decide("write_file", {"Path": "/out/a.md", "Content": "registered-docs"})["decision"]
+            == "allow"
+        )
+        assert (
+            decide("read_file", {"Path": "/x/specs/registered-docs-old/a.md"})["decision"]
+            == "allow"
+        )
+        assert decide("search_web", {"query": "x"})["decision"] == "allow"
+
+    async def test_deny_paths_env_rejects_invalid_values(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_DENY_PATHS", "not json")
+        with pytest.raises(ProviderError, match="not valid JSON"):
+            AntigravityProvider()
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_DENY_PATHS", json.dumps(["(unclosed"]))
+        with pytest.raises(ProviderError, match="invalid regular expression"):
+            AntigravityProvider()
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_DENY_PATHS", json.dumps("a"))
+        with pytest.raises(ProviderError, match="JSON array"):
+            AntigravityProvider()
+
+    async def test_deny_paths_survive_checkpoint_resume_without_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONDUCTOR_ANTIGRAVITY_DENY_PATHS", raising=False)
+        restored = AntigravityProvider(
+            checkpoint_state={"backend_settings": {"backend": "native"}, "deny_paths": ["a/b"]}
+        )
+        assert restored.get_checkpoint_state()["antigravity"]["deny_paths"] == ["a/b"]
 
     async def test_offline_survives_checkpoint_resume_without_env(
         self, monkeypatch: pytest.MonkeyPatch

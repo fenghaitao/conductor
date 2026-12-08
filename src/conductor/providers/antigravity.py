@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -80,25 +81,35 @@ _EFFORT_MAP: Final[dict[str, str]] = {
     "xhigh": "xhigh",
 }
 
-# Opt-in offline mode for tool-enabled agents. When the variable is truthy,
+# Opt-in guards for tool-enabled agents, both run-scoped. When either is set,
 # every ``agy`` turn gets ``--add-dir`` on a temporary folder whose
-# ``.agents/hooks.json`` registers a PreToolUse hook that denies agy's web,
-# browser and MCP tools and shell commands that reach the network. File and
-# shell tools stay on. The setting is saved in the checkpoint state so a
-# resumed run stays offline.
+# ``.agents/hooks.json`` registers a PreToolUse hook (the person's own ``agy``
+# settings are not changed):
+# - ``CONDUCTOR_ANTIGRAVITY_OFFLINE`` (truthy) denies agy's web, browser and
+#   MCP tools and shell commands that reach the network;
+# - ``CONDUCTOR_ANTIGRAVITY_DENY_PATHS`` (a JSON array of regular expressions)
+#   denies any tool call whose path, directory, file, cwd, command, target,
+#   search or URL arguments match one of them.
+# File and shell tools otherwise stay on. Both settings are saved in the
+# checkpoint state so a resumed run keeps them.
 _OFFLINE_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_OFFLINE"
-_OFFLINE_HOOK_NAME: Final[str] = "conductor-offline"
-_OFFLINE_HOOK_SCRIPT: Final[str] = "conductor_offline_hook.py"
+_DENY_PATHS_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_DENY_PATHS"
+_GUARD_HOOK_NAME: Final[str] = "conductor-guard"
+_GUARD_HOOK_SCRIPT: Final[str] = "conductor_guard_hook.py"
+_GUARD_HOOK_CONFIG: Final[str] = "conductor_guard.json"
 _OFFLINE_HOOK_MATCHER: Final[str] = (
     "search_web|read_url_content|search_marketplace|generate_image"
     "|call_mcp_tool|read_resource|list_resources"
     "|.*browser.*|run_command"
 )
-_OFFLINE_HOOK_SOURCE: Final[str] = r'''"""Conductor offline PreToolUse hook for agy (generated)."""
+_GUARD_HOOK_SOURCE: Final[str] = r'''"""Conductor PreToolUse guard hook for agy (generated)."""
 import json
 import re
 import sys
+from pathlib import Path
 
+CONFIG = json.loads((Path(__file__).resolve().parent / "conductor_guard.json").read_text())
+DENY = [re.compile(pattern) for pattern in CONFIG.get("deny_paths", [])]
 NETWORK_TOOLS = {
     "search_web", "read_url_content", "search_marketplace", "generate_image",
     "call_mcp_tool", "read_resource", "list_resources",
@@ -110,6 +121,15 @@ GIT_NETWORK = {"fetch", "pull", "clone", "ls-remote", "push", "remote"}
 PREFIXES = {"sudo", "env", "time", "nohup", "exec", "xargs", "command", "timeout"}
 SEGMENT_SPLIT = re.compile(r"[;&|\n`()]|\$\(")
 URL = re.compile(r"\b(?:https?|ftp)://")
+PATH_KEY = re.compile(r"path|file|dir|cwd|command|target|search|uri|url", re.I)
+NETWORK_REASON = (
+    "Network access is disabled for this workflow run: no web search, URL "
+    "fetch, browser, MCP or network commands. Work only from local files."
+)
+DENY_REASON = (
+    "This location is off limits for this workflow run (deny pattern {index}). "
+    "Work only from the inputs the task lists."
+)
 
 
 def network_command(command):
@@ -133,23 +153,33 @@ def network_command(command):
     return False
 
 
-REASON = (
-    "Network access is disabled for this workflow run: no web search, URL "
-    "fetch, browser, MCP or network commands. Work only from local files."
-)
+def path_values(value, key=""):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from path_values(v, str(k))
+    elif isinstance(value, list):
+        for v in value:
+            yield from path_values(v, key)
+    elif isinstance(value, str) and PATH_KEY.search(key):
+        yield value
 
 
 def decide(payload):
     call = payload.get("toolCall") or {}
     name = str(call.get("name") or "")
     args = call.get("args") or {}
-    if name in NETWORK_TOOLS or "browser" in name:
-        return "deny"
-    if name == "run_command":
-        command = str(args.get("CommandLine") or args.get("command") or "")
-        if network_command(command):
-            return "deny"
-    return "allow"
+    for value in path_values(args):
+        for index, pattern in enumerate(DENY, 1):
+            if pattern.search(value):
+                return "deny", DENY_REASON.format(index=index)
+    if CONFIG.get("offline"):
+        if name in NETWORK_TOOLS or "browser" in name:
+            return "deny", NETWORK_REASON
+        if name == "run_command":
+            command = str(args.get("CommandLine") or args.get("command") or "")
+            if network_command(command):
+                return "deny", NETWORK_REASON
+    return "allow", None
 
 
 def main():
@@ -157,10 +187,10 @@ def main():
         payload = json.load(sys.stdin)
     except ValueError:
         payload = {}
-    decision = decide(payload)
+    decision, reason = decide(payload)
     out = {"decision": decision}
-    if decision == "deny":
-        out["reason"] = REASON
+    if reason:
+        out["reason"] = reason
     sys.stdout.write(json.dumps(out))
 
 
@@ -175,22 +205,52 @@ def _offline_from_env() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
-def _write_offline_hooks_dir(base_dir: Path) -> None:
-    """Write ``.agents/hooks.json`` and the offline hook script under ``base_dir``.
+def _validate_deny_paths(value: Any, source: str) -> list[str]:
+    """Return ``value`` as a list of compilable regular expressions or raise."""
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        raise ProviderError(f"{source} must be a JSON array of non-empty regular expressions.")
+    for item in value:
+        try:
+            re.compile(item)
+        except re.error as exc:
+            raise ProviderError(
+                f"{source} has an invalid regular expression {item!r}: {exc}"
+            ) from exc
+    return list(value)
+
+
+def _deny_paths_from_env() -> list[str]:
+    """Return the regular expressions in ``CONDUCTOR_ANTIGRAVITY_DENY_PATHS``."""
+    raw = (os.environ.get(_DENY_PATHS_ENV_VAR) or "").strip()
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise ProviderError(f"{_DENY_PATHS_ENV_VAR} is not valid JSON: {exc}") from exc
+    return _validate_deny_paths(value, _DENY_PATHS_ENV_VAR)
+
+
+def _write_guard_hooks_dir(base_dir: Path, *, offline: bool, deny_paths: list[str]) -> None:
+    """Write ``.agents/hooks.json``, the guard hook script and its config under ``base_dir``.
 
     ``agy`` runs hook commands from the folder that holds ``hooks.json``, so
     the script path is relative to ``.agents``. The script runs on the same
-    Python interpreter as Conductor, in isolated mode.
+    Python interpreter as Conductor, in isolated mode. Deny patterns apply to
+    every tool; the offline checks only need the network-capable tools.
     """
     agents_dir = base_dir / ".agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
-    (agents_dir / _OFFLINE_HOOK_SCRIPT).write_text(_OFFLINE_HOOK_SOURCE, encoding="utf-8")
-    command = f"{shlex.quote(sys.executable)} -I ./{_OFFLINE_HOOK_SCRIPT}"
+    (agents_dir / _GUARD_HOOK_SCRIPT).write_text(_GUARD_HOOK_SOURCE, encoding="utf-8")
+    (agents_dir / _GUARD_HOOK_CONFIG).write_text(
+        json.dumps({"offline": offline, "deny_paths": deny_paths}), encoding="utf-8"
+    )
+    command = f"{shlex.quote(sys.executable)} -I ./{_GUARD_HOOK_SCRIPT}"
     hooks = {
-        _OFFLINE_HOOK_NAME: {
+        _GUARD_HOOK_NAME: {
             "PreToolUse": [
                 {
-                    "matcher": _OFFLINE_HOOK_MATCHER,
+                    "matcher": ".*" if deny_paths else _OFFLINE_HOOK_MATCHER,
                     "hooks": [{"type": "command", "command": command, "timeout": 10}],
                 }
             ]
@@ -550,10 +610,15 @@ class AntigravityProvider(AgentProvider):
                 raise ProviderError("Requested Antigravity backend conflicts with the checkpoint")
             self._backend_settings: dict[str, Any] = deepcopy(validated)
             self._offline = bool(checkpoint_state.get("offline")) or _offline_from_env()
+            saved_deny = _validate_deny_paths(
+                checkpoint_state.get("deny_paths", []), "Antigravity checkpoint deny_paths"
+            )
+            self._deny_paths = list(dict.fromkeys([*saved_deny, *_deny_paths_from_env()]))
         else:
             self._backend = resolve_backend(backend)
             self._backend_settings = backend_settings(self._backend)
             self._offline = _offline_from_env()
+            self._deny_paths = _deny_paths_from_env()
 
         self._label = backend_label(self._backend)
         self._default_model = model or default_model(self._backend)
@@ -571,6 +636,8 @@ class AntigravityProvider(AgentProvider):
         state: dict[str, Any] = {"backend_settings": deepcopy(self._backend_settings)}
         if self._offline:
             state["offline"] = True
+        if self._deny_paths:
+            state["deny_paths"] = list(self._deny_paths)
         return {"antigravity": state}
 
     def get_session_ids(self) -> dict[str, str]:
@@ -924,7 +991,7 @@ class AntigravityProvider(AgentProvider):
         disable_tools: bool,
         notools_dir: Path | None,
         use_stdin_stream: bool,
-        offline_dir: Path | None = None,
+        guard_dir: Path | None = None,
     ) -> list[str]:
         """Construct the ``agy`` command-line invocation for a single turn."""
         args: list[str] = [
@@ -949,8 +1016,8 @@ class AntigravityProvider(AgentProvider):
             )
 
         if not disable_tools:
-            if offline_dir is not None:
-                args.append(f"--add-dir={offline_dir}")
+            if guard_dir is not None:
+                args.append(f"--add-dir={guard_dir}")
             args.append("--dangerously-skip-permissions")
 
         if use_stdin_stream:
@@ -996,9 +1063,9 @@ class AntigravityProvider(AgentProvider):
             if (disable_tools and conversation_id is None)
             else None
         )
-        offline_ctx = (
-            tempfile.TemporaryDirectory(prefix="conductor-agy-offline-")
-            if (self._offline and not disable_tools)
+        guard_ctx = (
+            tempfile.TemporaryDirectory(prefix="conductor-agy-guard-")
+            if ((self._offline or self._deny_paths) and not disable_tools)
             else None
         )
         try:
@@ -1010,10 +1077,12 @@ class AntigravityProvider(AgentProvider):
                     agent.system_prompt,
                     allow_finish=json_schema is not None,
                 )
-            offline_dir: Path | None = None
-            if offline_ctx is not None:
-                offline_dir = Path(offline_ctx.name)
-                _write_offline_hooks_dir(offline_dir)
+            guard_dir: Path | None = None
+            if guard_ctx is not None:
+                guard_dir = Path(guard_ctx.name)
+                _write_guard_hooks_dir(
+                    guard_dir, offline=self._offline, deny_paths=self._deny_paths
+                )
 
             cmd = self._build_cli_args(
                 cli_path,
@@ -1025,7 +1094,7 @@ class AntigravityProvider(AgentProvider):
                 disable_tools=disable_tools,
                 notools_dir=notools_dir,
                 use_stdin_stream=use_stdin_stream,
-                offline_dir=offline_dir,
+                guard_dir=guard_dir,
             )
 
             proc, spawn_interrupted = await self._await_with_guards(
@@ -1421,8 +1490,8 @@ class AntigravityProvider(AgentProvider):
         finally:
             if temp_ctx is not None:
                 temp_ctx.cleanup()
-            if offline_ctx is not None:
-                offline_ctx.cleanup()
+            if guard_ctx is not None:
+                guard_ctx.cleanup()
 
         if not interrupted and result_response:
             final_text = result_response
