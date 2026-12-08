@@ -89,11 +89,17 @@ _EFFORT_MAP: Final[dict[str, str]] = {
 #   MCP tools and shell commands that reach the network;
 # - ``CONDUCTOR_ANTIGRAVITY_DENY_PATHS`` (a JSON array of regular expressions)
 #   denies any tool call whose path, directory, file, cwd, command, target,
-#   search or URL arguments match one of them.
+#   search or URL arguments match one of them;
+# - ``CONDUCTOR_ANTIGRAVITY_ALLOW_COMMANDS`` (a JSON array of regular
+#   expressions) exempts a ``run_command`` line from the offline network check
+#   when the whole line matches one of them and holds no shell operator,
+#   redirection or substitution (deny paths still apply), for a workflow's own
+#   vetted fetch command.
 # File and shell tools otherwise stay on. Both settings are saved in the
 # checkpoint state so a resumed run keeps them.
 _OFFLINE_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_OFFLINE"
 _DENY_PATHS_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_DENY_PATHS"
+_ALLOW_COMMANDS_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_ALLOW_COMMANDS"
 _GUARD_HOOK_NAME: Final[str] = "conductor-guard"
 _GUARD_HOOK_SCRIPT: Final[str] = "conductor_guard_hook.py"
 _GUARD_HOOK_CONFIG: Final[str] = "conductor_guard.json"
@@ -110,6 +116,8 @@ from pathlib import Path
 
 CONFIG = json.loads((Path(__file__).resolve().parent / "conductor_guard.json").read_text())
 DENY = [re.compile(pattern) for pattern in CONFIG.get("deny_paths", [])]
+ALLOW = [re.compile(pattern) for pattern in CONFIG.get("allow_commands", [])]
+SHELL_OPERATOR = re.compile(r"[;&|<>`\n\r]|\$[({]")
 NETWORK_TOOLS = {
     "search_web", "read_url_content", "search_marketplace", "generate_image",
     "call_mcp_tool", "read_resource", "list_resources",
@@ -153,6 +161,12 @@ def network_command(command):
     return False
 
 
+def allowed_command(command):
+    if SHELL_OPERATOR.search(command):
+        return False
+    return any(pattern.fullmatch(command.strip()) for pattern in ALLOW)
+
+
 def path_values(value, key=""):
     if isinstance(value, dict):
         for k, v in value.items():
@@ -177,6 +191,8 @@ def decide(payload):
             return "deny", NETWORK_REASON
         if name == "run_command":
             command = str(args.get("CommandLine") or args.get("command") or "")
+            if allowed_command(command):
+                return "allow", None
             if network_command(command):
                 return "deny", NETWORK_REASON
     return "allow", None
@@ -219,19 +235,30 @@ def _validate_deny_paths(value: Any, source: str) -> list[str]:
     return list(value)
 
 
-def _deny_paths_from_env() -> list[str]:
-    """Return the regular expressions in ``CONDUCTOR_ANTIGRAVITY_DENY_PATHS``."""
-    raw = (os.environ.get(_DENY_PATHS_ENV_VAR) or "").strip()
+def _patterns_from_env(name: str) -> list[str]:
+    """Return the regular expressions in the JSON array environment variable ``name``."""
+    raw = (os.environ.get(name) or "").strip()
     if not raw:
         return []
     try:
         value = json.loads(raw)
     except ValueError as exc:
-        raise ProviderError(f"{_DENY_PATHS_ENV_VAR} is not valid JSON: {exc}") from exc
-    return _validate_deny_paths(value, _DENY_PATHS_ENV_VAR)
+        raise ProviderError(f"{name} is not valid JSON: {exc}") from exc
+    return _validate_deny_paths(value, name)
 
 
-def _write_guard_hooks_dir(base_dir: Path, *, offline: bool, deny_paths: list[str]) -> None:
+def _deny_paths_from_env() -> list[str]:
+    """Return the regular expressions in ``CONDUCTOR_ANTIGRAVITY_DENY_PATHS``."""
+    return _patterns_from_env(_DENY_PATHS_ENV_VAR)
+
+
+def _write_guard_hooks_dir(
+    base_dir: Path,
+    *,
+    offline: bool,
+    deny_paths: list[str],
+    allow_commands: list[str] | None = None,
+) -> None:
     """Write ``.agents/hooks.json``, the guard hook script and its config under ``base_dir``.
 
     ``agy`` runs hook commands from the folder that holds ``hooks.json``, so
@@ -243,7 +270,14 @@ def _write_guard_hooks_dir(base_dir: Path, *, offline: bool, deny_paths: list[st
     agents_dir.mkdir(parents=True, exist_ok=True)
     (agents_dir / _GUARD_HOOK_SCRIPT).write_text(_GUARD_HOOK_SOURCE, encoding="utf-8")
     (agents_dir / _GUARD_HOOK_CONFIG).write_text(
-        json.dumps({"offline": offline, "deny_paths": deny_paths}), encoding="utf-8"
+        json.dumps(
+            {
+                "offline": offline,
+                "deny_paths": deny_paths,
+                "allow_commands": list(allow_commands or []),
+            }
+        ),
+        encoding="utf-8",
     )
     command = f"{shlex.quote(sys.executable)} -I ./{_GUARD_HOOK_SCRIPT}"
     hooks = {
@@ -614,11 +648,19 @@ class AntigravityProvider(AgentProvider):
                 checkpoint_state.get("deny_paths", []), "Antigravity checkpoint deny_paths"
             )
             self._deny_paths = list(dict.fromkeys([*saved_deny, *_deny_paths_from_env()]))
+            saved_allow = _validate_deny_paths(
+                checkpoint_state.get("allow_commands", []),
+                "Antigravity checkpoint allow_commands",
+            )
+            self._allow_commands = list(
+                dict.fromkeys([*saved_allow, *_patterns_from_env(_ALLOW_COMMANDS_ENV_VAR)])
+            )
         else:
             self._backend = resolve_backend(backend)
             self._backend_settings = backend_settings(self._backend)
             self._offline = _offline_from_env()
             self._deny_paths = _deny_paths_from_env()
+            self._allow_commands = _patterns_from_env(_ALLOW_COMMANDS_ENV_VAR)
 
         self._label = backend_label(self._backend)
         self._default_model = model or default_model(self._backend)
@@ -638,6 +680,8 @@ class AntigravityProvider(AgentProvider):
             state["offline"] = True
         if self._deny_paths:
             state["deny_paths"] = list(self._deny_paths)
+        if self._allow_commands:
+            state["allow_commands"] = list(self._allow_commands)
         return {"antigravity": state}
 
     def get_session_ids(self) -> dict[str, str]:
@@ -1081,7 +1125,10 @@ class AntigravityProvider(AgentProvider):
             if guard_ctx is not None:
                 guard_dir = Path(guard_ctx.name)
                 _write_guard_hooks_dir(
-                    guard_dir, offline=self._offline, deny_paths=self._deny_paths
+                    guard_dir,
+                    offline=self._offline,
+                    deny_paths=self._deny_paths,
+                    allow_commands=self._allow_commands,
                 )
 
             cmd = self._build_cli_args(

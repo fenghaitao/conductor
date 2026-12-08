@@ -67,6 +67,12 @@ workflow:
   agent only the pattern's number. Invalid JSON or regular expressions fail at
   provider creation. The list is saved in `provider_state.antigravity`, so a
   resumed run keeps it.
+- **Allowed Commands**: Set `CONDUCTOR_ANTIGRAVITY_ALLOW_COMMANDS` to a JSON
+  array of regular expressions to let a workflow's own vetted fetch command
+  through the offline check. A `run_command` line is exempt only when the
+  whole line matches one of them and it holds no shell operator, redirection,
+  backtick or `$(`/`${` substitution anywhere. Deny paths still apply. Saved in
+  `provider_state.antigravity` like the other guards.
 - **Working Directory**: Agent `working_dir` is passed as the `agy` subprocess
   working directory (`cwd`).
 - **MCP Servers**: Like `claude-agent-sdk` and `codex`, MCP servers are managed
