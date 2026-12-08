@@ -14,8 +14,10 @@ import asyncio
 import json
 import logging
 import os
+import shlex
 import shutil
 import signal
+import sys
 import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
@@ -77,6 +79,124 @@ _EFFORT_MAP: Final[dict[str, str]] = {
     "high": "high",
     "xhigh": "xhigh",
 }
+
+# Opt-in offline mode for tool-enabled agents. When the variable is truthy,
+# every ``agy`` turn gets ``--add-dir`` on a temporary folder whose
+# ``.agents/hooks.json`` registers a PreToolUse hook that denies agy's web,
+# browser and MCP tools and shell commands that reach the network. File and
+# shell tools stay on. The setting is saved in the checkpoint state so a
+# resumed run stays offline.
+_OFFLINE_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_OFFLINE"
+_OFFLINE_HOOK_NAME: Final[str] = "conductor-offline"
+_OFFLINE_HOOK_SCRIPT: Final[str] = "conductor_offline_hook.py"
+_OFFLINE_HOOK_MATCHER: Final[str] = (
+    "search_web|read_url_content|search_marketplace|generate_image"
+    "|call_mcp_tool|read_resource|list_resources"
+    "|.*browser.*|run_command"
+)
+_OFFLINE_HOOK_SOURCE: Final[str] = r'''"""Conductor offline PreToolUse hook for agy (generated)."""
+import json
+import re
+import sys
+
+NETWORK_TOOLS = {
+    "search_web", "read_url_content", "search_marketplace", "generate_image",
+    "call_mcp_tool", "read_resource", "list_resources",
+}
+NETWORK_PROGRAMS = {
+    "gh", "curl", "wget", "ssh", "scp", "sftp", "ftp", "telnet", "nc", "ncat", "rsync",
+}
+GIT_NETWORK = {"fetch", "pull", "clone", "ls-remote", "push", "remote"}
+PREFIXES = {"sudo", "env", "time", "nohup", "exec", "xargs", "command", "timeout"}
+SEGMENT_SPLIT = re.compile(r"[;&|\n`()]|\$\(")
+URL = re.compile(r"\b(?:https?|ftp)://")
+
+
+def network_command(command):
+    if URL.search(command):
+        return True
+    for segment in SEGMENT_SPLIT.split(command):
+        words = segment.split()
+        while words and (words[0] in PREFIXES or "=" in words[0] or words[0].isdigit()):
+            words = words[1:]
+        if not words:
+            continue
+        program = words[0].rsplit("/", 1)[-1].strip("'\"")
+        if program in NETWORK_PROGRAMS:
+            return True
+        if program == "git":
+            rest = words[1:]
+            while rest and rest[0].startswith("-"):
+                rest = rest[2:] if rest[0] in {"-C", "-c"} else rest[1:]
+            if rest and rest[0] in GIT_NETWORK:
+                return True
+    return False
+
+
+REASON = (
+    "Network access is disabled for this workflow run: no web search, URL "
+    "fetch, browser, MCP or network commands. Work only from local files."
+)
+
+
+def decide(payload):
+    call = payload.get("toolCall") or {}
+    name = str(call.get("name") or "")
+    args = call.get("args") or {}
+    if name in NETWORK_TOOLS or "browser" in name:
+        return "deny"
+    if name == "run_command":
+        command = str(args.get("CommandLine") or args.get("command") or "")
+        if network_command(command):
+            return "deny"
+    return "allow"
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        payload = {}
+    decision = decide(payload)
+    out = {"decision": decision}
+    if decision == "deny":
+        out["reason"] = REASON
+    sys.stdout.write(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def _offline_from_env() -> bool:
+    """Return whether ``CONDUCTOR_ANTIGRAVITY_OFFLINE`` asks for offline agents."""
+    raw = (os.environ.get(_OFFLINE_ENV_VAR) or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _write_offline_hooks_dir(base_dir: Path) -> None:
+    """Write ``.agents/hooks.json`` and the offline hook script under ``base_dir``.
+
+    ``agy`` runs hook commands from the folder that holds ``hooks.json``, so
+    the script path is relative to ``.agents``. The script runs on the same
+    Python interpreter as Conductor, in isolated mode.
+    """
+    agents_dir = base_dir / ".agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    (agents_dir / _OFFLINE_HOOK_SCRIPT).write_text(_OFFLINE_HOOK_SOURCE, encoding="utf-8")
+    command = f"{shlex.quote(sys.executable)} -I ./{_OFFLINE_HOOK_SCRIPT}"
+    hooks = {
+        _OFFLINE_HOOK_NAME: {
+            "PreToolUse": [
+                {
+                    "matcher": _OFFLINE_HOOK_MATCHER,
+                    "hooks": [{"type": "command", "command": command, "timeout": 10}],
+                }
+            ]
+        }
+    }
+    (agents_dir / "hooks.json").write_text(json.dumps(hooks, indent=2), encoding="utf-8")
 
 
 @dataclass(slots=True)
@@ -429,9 +549,11 @@ class AntigravityProvider(AgentProvider):
             if backend is not None and resolve_backend(backend) != self._backend:
                 raise ProviderError("Requested Antigravity backend conflicts with the checkpoint")
             self._backend_settings: dict[str, Any] = deepcopy(validated)
+            self._offline = bool(checkpoint_state.get("offline")) or _offline_from_env()
         else:
             self._backend = resolve_backend(backend)
             self._backend_settings = backend_settings(self._backend)
+            self._offline = _offline_from_env()
 
         self._label = backend_label(self._backend)
         self._default_model = model or default_model(self._backend)
@@ -446,7 +568,10 @@ class AntigravityProvider(AgentProvider):
 
     def get_checkpoint_state(self) -> dict[str, dict[str, Any]]:
         """Persist public backend routing settings without any credentials."""
-        return {"antigravity": {"backend_settings": deepcopy(self._backend_settings)}}
+        state: dict[str, Any] = {"backend_settings": deepcopy(self._backend_settings)}
+        if self._offline:
+            state["offline"] = True
+        return {"antigravity": state}
 
     def get_session_ids(self) -> dict[str, str]:
         """Return checkpointable ``agy`` conversation IDs keyed by agent name."""
@@ -799,6 +924,7 @@ class AntigravityProvider(AgentProvider):
         disable_tools: bool,
         notools_dir: Path | None,
         use_stdin_stream: bool,
+        offline_dir: Path | None = None,
     ) -> list[str]:
         """Construct the ``agy`` command-line invocation for a single turn."""
         args: list[str] = [
@@ -823,6 +949,8 @@ class AntigravityProvider(AgentProvider):
             )
 
         if not disable_tools:
+            if offline_dir is not None:
+                args.append(f"--add-dir={offline_dir}")
             args.append("--dangerously-skip-permissions")
 
         if use_stdin_stream:
@@ -868,6 +996,11 @@ class AntigravityProvider(AgentProvider):
             if (disable_tools and conversation_id is None)
             else None
         )
+        offline_ctx = (
+            tempfile.TemporaryDirectory(prefix="conductor-agy-offline-")
+            if (self._offline and not disable_tools)
+            else None
+        )
         try:
             notools_dir: Path | None = None
             if temp_ctx is not None:
@@ -877,6 +1010,10 @@ class AntigravityProvider(AgentProvider):
                     agent.system_prompt,
                     allow_finish=json_schema is not None,
                 )
+            offline_dir: Path | None = None
+            if offline_ctx is not None:
+                offline_dir = Path(offline_ctx.name)
+                _write_offline_hooks_dir(offline_dir)
 
             cmd = self._build_cli_args(
                 cli_path,
@@ -888,6 +1025,7 @@ class AntigravityProvider(AgentProvider):
                 disable_tools=disable_tools,
                 notools_dir=notools_dir,
                 use_stdin_stream=use_stdin_stream,
+                offline_dir=offline_dir,
             )
 
             proc, spawn_interrupted = await self._await_with_guards(
@@ -1283,6 +1421,8 @@ class AntigravityProvider(AgentProvider):
         finally:
             if temp_ctx is not None:
                 temp_ctx.cleanup()
+            if offline_ctx is not None:
+                offline_ctx.cleanup()
 
         if not interrupted and result_response:
             final_text = result_response

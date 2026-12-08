@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -144,12 +147,25 @@ class _SubprocessRecorder:
                 if agent_file.is_file():
                     notools_md = agent_file.read_text(encoding="utf-8")
 
+        offline_hooks: dict[str, Any] | None = None
+        offline_script: Path | None = None
+        for arg in cmd:
+            if arg.startswith("--add-dir="):
+                hooks_file = Path(arg.removeprefix("--add-dir=")) / ".agents" / "hooks.json"
+                if hooks_file.is_file():
+                    offline_hooks = json.loads(hooks_file.read_text(encoding="utf-8"))
+                    script = hooks_file.parent / "conductor_offline_hook.py"
+                    offline_script = Path(tempfile.mkdtemp()) / script.name
+                    offline_script.write_text(script.read_text(encoding="utf-8"))
+
         self.calls.append(
             {
                 "cmd": list(cmd),
                 "cwd": kwargs.get("cwd"),
                 "limit": kwargs.get("limit"),
                 "notools_md": notools_md,
+                "offline_hooks": offline_hooks,
+                "offline_script": offline_script,
             }
         )
         nxt = self._processes.pop(0)
@@ -368,6 +384,81 @@ class TestConfigurationAndCapabilities:
         assert "tools: []" in call["notools_md"]
         assert "inheritCustomizations: false" in call["notools_md"]
         assert "Be concise." in call["notools_md"]
+
+    async def test_offline_env_adds_deny_hook_dir_for_tool_agents(
+        self, cli_stub: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_OFFLINE", "1")
+        recorder = _SubprocessRecorder([_FakeProcess(_std_events("ok"))])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider()
+            await provider.execute(_agent(), {}, "prompt")
+
+        call = recorder.calls[0]
+        assert "--dangerously-skip-permissions" in call["cmd"]
+        assert any(a.startswith("--add-dir=") for a in call["cmd"])
+        hooks = call["offline_hooks"]
+        assert hooks is not None
+        (group,) = hooks["conductor-offline"]["PreToolUse"]
+        assert "search_web" in group["matcher"]
+        assert "run_command" in group["matcher"]
+        assert provider.get_checkpoint_state()["antigravity"]["offline"] is True
+
+        def decide(name: str, args: dict[str, Any]) -> str:
+            payload = json.dumps({"toolCall": {"name": name, "args": args}})
+            proc = subprocess.run(
+                [sys.executable, "-I", str(call["offline_script"])],
+                input=payload,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return json.loads(proc.stdout)["decision"]
+
+        assert decide("search_web", {"query": "x"}) == "deny"
+        assert decide("read_url_content", {"Url": "https://example.com"}) == "deny"
+        assert decide("browser_click_element", {}) == "deny"
+        assert decide("call_mcp_tool", {}) == "deny"
+        assert decide("run_command", {"CommandLine": "gh pr view 1"}) == "deny"
+        assert decide("run_command", {"CommandLine": "cd a && git fetch origin"}) == "deny"
+        assert decide("run_command", {"CommandLine": "curl -s https://example.com"}) == "deny"
+        assert decide("run_command", {"CommandLine": "git log --oneline -3"}) == "allow"
+        assert decide("run_command", {"CommandLine": "rg -n ssh src"}) == "allow"
+        assert decide("run_command", {"CommandLine": "grep -rn curl src | head"}) == "allow"
+        assert decide("run_command", {"CommandLine": "git -C repo show HEAD:a.md"}) == "allow"
+        assert decide("run_command", {"CommandLine": "git -C repo fetch origin"}) == "deny"
+        assert decide("run_command", {"CommandLine": "ls; /usr/bin/wget x"}) == "deny"
+        assert decide("run_command", {"CommandLine": "echo $(gh api user)"}) == "deny"
+        assert decide("run_command", {"CommandLine": "timeout 30 ssh host ls"}) == "deny"
+        assert decide("view_file", {"Path": "/a"}) == "allow"
+
+    async def test_offline_off_by_default_and_skipped_for_toolless_agents(
+        self, cli_stub: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONDUCTOR_ANTIGRAVITY_OFFLINE", raising=False)
+        recorder = _SubprocessRecorder([_FakeProcess(_std_events("ok"))])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider()
+            await provider.execute(_agent(), {}, "prompt")
+        assert not any(a.startswith("--add-dir=") for a in recorder.calls[0]["cmd"])
+        assert "offline" not in provider.get_checkpoint_state()["antigravity"]
+
+        monkeypatch.setenv("CONDUCTOR_ANTIGRAVITY_OFFLINE", "true")
+        recorder = _SubprocessRecorder([_FakeProcess(_std_events("ok"))])
+        with patch("asyncio.create_subprocess_exec", new=recorder):
+            provider = AntigravityProvider()
+            await provider.execute(_agent(tools=[]), {}, "prompt", tools=[])
+        assert recorder.calls[0]["offline_hooks"] is None
+        assert recorder.calls[0]["notools_md"] is not None
+
+    async def test_offline_survives_checkpoint_resume_without_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CONDUCTOR_ANTIGRAVITY_OFFLINE", raising=False)
+        restored = AntigravityProvider(
+            checkpoint_state={"backend_settings": {"backend": "native"}, "offline": True}
+        )
+        assert restored.get_checkpoint_state()["antigravity"]["offline"] is True
 
     async def test_empty_tools_with_output_schema_retains_finish_tool(self, cli_stub: Path) -> None:
         recorder = _SubprocessRecorder(
