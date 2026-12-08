@@ -94,12 +94,17 @@ _EFFORT_MAP: Final[dict[str, str]] = {
 #   expressions) exempts a ``run_command`` line from the offline network check
 #   when the whole line matches one of them and holds no shell operator,
 #   redirection or substitution (deny paths still apply), for a workflow's own
-#   vetted fetch command.
+#   vetted fetch command;
+# - ``CONDUCTOR_ANTIGRAVITY_GUARD_LOG`` (a file path) makes the hook append one
+#   JSON line per checked tool call: the tool, its path-like arguments in full,
+#   the decision and the rule that decided (for audits; the event log may
+#   shorten long arguments).
 # File and shell tools otherwise stay on. Both settings are saved in the
 # checkpoint state so a resumed run keeps them.
 _OFFLINE_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_OFFLINE"
 _DENY_PATHS_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_DENY_PATHS"
 _ALLOW_COMMANDS_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_ALLOW_COMMANDS"
+_GUARD_LOG_ENV_VAR: Final[str] = "CONDUCTOR_ANTIGRAVITY_GUARD_LOG"
 _GUARD_HOOK_NAME: Final[str] = "conductor-guard"
 _GUARD_HOOK_SCRIPT: Final[str] = "conductor_guard_hook.py"
 _GUARD_HOOK_CONFIG: Final[str] = "conductor_guard.json"
@@ -179,23 +184,42 @@ def path_values(value, key=""):
 
 
 def decide(payload):
+    """Return (decision, reason, kind); kind names the rule that decided."""
     call = payload.get("toolCall") or {}
     name = str(call.get("name") or "")
     args = call.get("args") or {}
     for value in path_values(args):
         for index, pattern in enumerate(DENY, 1):
             if pattern.search(value):
-                return "deny", DENY_REASON.format(index=index)
+                return "deny", DENY_REASON.format(index=index), f"deny-path:{index}"
     if CONFIG.get("offline"):
         if name in NETWORK_TOOLS or "browser" in name:
-            return "deny", NETWORK_REASON
+            return "deny", NETWORK_REASON, "network"
         if name == "run_command":
             command = str(args.get("CommandLine") or args.get("command") or "")
             if allowed_command(command):
-                return "allow", None
+                return "allow", None, "allowed-command"
             if network_command(command):
-                return "deny", NETWORK_REASON
-    return "allow", None
+                return "deny", NETWORK_REASON, "network"
+    return "allow", None, ""
+
+
+def log(payload, decision, kind):
+    path = CONFIG.get("log")
+    if not path:
+        return
+    call = payload.get("toolCall") or {}
+    record = {
+        "tool": str(call.get("name") or ""),
+        "values": [value[:4000] for value in path_values(call.get("args") or {})][:20],
+        "decision": decision,
+        "kind": kind,
+    }
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+    except OSError:
+        pass
 
 
 def main():
@@ -203,7 +227,8 @@ def main():
         payload = json.load(sys.stdin)
     except ValueError:
         payload = {}
-    decision, reason = decide(payload)
+    decision, reason, kind = decide(payload)
+    log(payload, decision, kind)
     out = {"decision": decision}
     if reason:
         out["reason"] = reason
@@ -247,6 +272,12 @@ def _patterns_from_env(name: str) -> list[str]:
     return _validate_deny_paths(value, name)
 
 
+def _guard_log_from_env() -> str | None:
+    """Return the absolute ``CONDUCTOR_ANTIGRAVITY_GUARD_LOG`` path, if set."""
+    raw = (os.environ.get(_GUARD_LOG_ENV_VAR) or "").strip()
+    return str(Path(raw).expanduser().absolute()) if raw else None
+
+
 def _deny_paths_from_env() -> list[str]:
     """Return the regular expressions in ``CONDUCTOR_ANTIGRAVITY_DENY_PATHS``."""
     return _patterns_from_env(_DENY_PATHS_ENV_VAR)
@@ -258,6 +289,7 @@ def _write_guard_hooks_dir(
     offline: bool,
     deny_paths: list[str],
     allow_commands: list[str] | None = None,
+    log_path: str | None = None,
 ) -> None:
     """Write ``.agents/hooks.json``, the guard hook script and its config under ``base_dir``.
 
@@ -275,6 +307,7 @@ def _write_guard_hooks_dir(
                 "offline": offline,
                 "deny_paths": deny_paths,
                 "allow_commands": list(allow_commands or []),
+                "log": log_path or "",
             }
         ),
         encoding="utf-8",
@@ -655,12 +688,17 @@ class AntigravityProvider(AgentProvider):
             self._allow_commands = list(
                 dict.fromkeys([*saved_allow, *_patterns_from_env(_ALLOW_COMMANDS_ENV_VAR)])
             )
+            saved_log = checkpoint_state.get("guard_log")
+            if saved_log is not None and not isinstance(saved_log, str):
+                raise ProviderError("Invalid Antigravity checkpoint guard_log")
+            self._guard_log = _guard_log_from_env() or saved_log or None
         else:
             self._backend = resolve_backend(backend)
             self._backend_settings = backend_settings(self._backend)
             self._offline = _offline_from_env()
             self._deny_paths = _deny_paths_from_env()
             self._allow_commands = _patterns_from_env(_ALLOW_COMMANDS_ENV_VAR)
+            self._guard_log = _guard_log_from_env()
 
         self._label = backend_label(self._backend)
         self._default_model = model or default_model(self._backend)
@@ -682,6 +720,8 @@ class AntigravityProvider(AgentProvider):
             state["deny_paths"] = list(self._deny_paths)
         if self._allow_commands:
             state["allow_commands"] = list(self._allow_commands)
+        if self._guard_log:
+            state["guard_log"] = self._guard_log
         return {"antigravity": state}
 
     def get_session_ids(self) -> dict[str, str]:
@@ -1129,6 +1169,7 @@ class AntigravityProvider(AgentProvider):
                     offline=self._offline,
                     deny_paths=self._deny_paths,
                     allow_commands=self._allow_commands,
+                    log_path=self._guard_log,
                 )
 
             cmd = self._build_cli_args(
