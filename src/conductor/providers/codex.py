@@ -251,7 +251,7 @@ class CodexProvider(AgentProvider):
         # Each execution owns its own thread; the id map is a plain dict
         # mutated only from the event loop.
         concurrent_safe=True,
-        upstream_pin="openai-codex>=0.163.0,<0.164",
+        upstream_pin="openai-codex>=0.174.0,<0.175",
         maintainer="unassigned (experimental)",
     )
 
@@ -297,7 +297,7 @@ class CodexProvider(AgentProvider):
             raise ProviderError(
                 "The 'openai-codex' package is required for the codex provider "
                 "but is not installed.",
-                suggestion="Install it with: uv add 'openai-codex>=0.163.0,<0.164'",
+                suggestion="Install it with: uv add 'openai-codex>=0.174.0,<0.175'",
             )
 
         if checkpoint_state is not None:

@@ -62,7 +62,7 @@ environment-based behavior; supply the original backend explicitly for those.
 
 ## SDK compatibility and durable callers
 
-The Codex extra supports SDK `>=0.163.0,<0.164`. Copilot startup cleanup has
+The Codex extra supports SDK `>=0.174.0,<0.175`. Copilot startup cleanup has
 an isolated compatibility adapter for this SDK's private transport. It retains
 delayed process creation when cancellation wins, closes the eventual process
 even after the event loop exits, and refuses unknown transport layouts.
