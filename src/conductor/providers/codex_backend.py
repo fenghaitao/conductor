@@ -239,7 +239,7 @@ def backend_environment(settings: dict) -> dict[str, str]:
 
 
 def guard_startup(client: Any, config: Any) -> None:
-    """Guard SDK 0.163 process creation, including cancellation before Popen returns.
+    """Guard SDK process creation, including cancellation before Popen returns.
 
     This is the one isolated SDK-internal compatibility boundary. Its async
     start() normally drops the executor future on cancellation. Keep that
