@@ -1554,7 +1554,7 @@ async def run_workflow_async(
     dashboard: Any = None
     engine: WorkflowEngine | None = None
     terminal_recorded = False
-    run_metadata: dict[str, str] = {}
+    run_metadata: dict[str, Any] = {}
     workflow_name = ""
 
     if web:
@@ -2099,7 +2099,7 @@ async def resume_workflow_async(
     dashboard: Any = None
     engine: WorkflowEngine | None = None
     terminal_recorded = False
-    run_metadata: dict[str, str] = {}
+    run_metadata: dict[str, Any] = {}
     workflow_name = ""
     resolved_workflow_path: Path | None = None
 
