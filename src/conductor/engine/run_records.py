@@ -21,16 +21,18 @@ logger = logging.getLogger(__name__)
 _RUN_ID = re.compile(r"[0-9a-fA-F]{1,32}")
 
 
-def terminal_records_dir() -> Path:
+def terminal_records_dir(run_dir: Path | None = None) -> Path:
     """Use the same project-scoped runtime directory as event logs."""
-    return _conductor_run_dir() / "terminal"
+    return (run_dir if run_dir is not None else _conductor_run_dir()) / "terminal"
 
 
-def read_terminal_record(run_id: str) -> dict[str, Any] | None:
+def read_terminal_record(
+    run_id: str, *, run_dir: Path | None = None
+) -> dict[str, Any] | None:
     """Read a completed attempt by ID; ignore missing or malformed records."""
     if not _RUN_ID.fullmatch(run_id):
         return None
-    path = terminal_records_dir() / f"{run_id}.json"
+    path = terminal_records_dir(run_dir) / f"{run_id}.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if (
@@ -48,11 +50,11 @@ def read_terminal_record(run_id: str) -> dict[str, Any] | None:
     return None
 
 
-def read_terminal_records() -> list[dict[str, Any]]:
+def read_terminal_records(*, run_dir: Path | None = None) -> list[dict[str, Any]]:
     """Return readable terminal records, newest start first."""
     records = []
-    for path in terminal_records_dir().glob("*.json"):
-        record = read_terminal_record(path.stem)
+    for path in terminal_records_dir(run_dir).glob("*.json"):
+        record = read_terminal_record(path.stem, run_dir=run_dir)
         if record is not None:
             records.append(record)
     records.sort(key=lambda record: record["started_at"], reverse=True)
@@ -103,7 +105,7 @@ def record_terminal_run(
         first_start = previous.get("started_at") or attempt_start
         ended_at = datetime.now(UTC)
         try:
-            usage = engine.get_execution_summary().get("usage") or {} if engine else {}
+            usage = (engine.get_execution_summary().get("usage") or {}) if engine else {}
         except Exception:
             logger.debug("Could not obtain terminal run usage", exc_info=True)
             usage = {}
