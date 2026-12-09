@@ -406,9 +406,7 @@ def _scan_event_logs(
     # authoritative while that same run is active (e.g. during resume).
     records = read_terminal_records(run_dir=run_dir)
     recorded_ids = {record["run_id"] for record in records}
-    entries = [
-        record for record in records if record["run_id"] not in running_run_ids
-    ]
+    entries = [record for record in records if record["run_id"] not in running_run_ids]
     legacy_count = 0
     for lf in log_files:
         if legacy_count >= recent:
