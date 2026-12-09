@@ -26,9 +26,7 @@ def terminal_records_dir(run_dir: Path | None = None) -> Path:
     return (run_dir if run_dir is not None else _conductor_run_dir()) / "terminal"
 
 
-def read_terminal_record(
-    run_id: str, *, run_dir: Path | None = None
-) -> dict[str, Any] | None:
+def read_terminal_record(run_id: str, *, run_dir: Path | None = None) -> dict[str, Any] | None:
     """Read a completed attempt by ID; ignore missing or malformed records."""
     if not _RUN_ID.fullmatch(run_id):
         return None
@@ -94,7 +92,7 @@ def record_terminal_run(
     output: dict[str, Any],
     error: BaseException | None,
     engine: WorkflowEngine | None,
-    metadata: dict[str, str],
+    metadata: dict[str, Any],
 ) -> None:
     """Best-effort diagnostic write; never mask the workflow's outcome."""
     if subscriber is None or workflow_path is None:
@@ -121,9 +119,7 @@ def record_terminal_run(
                 "started_at": first_start,
                 "attempt_started_at": attempt_start,
                 "ended_at": ended_at.isoformat(),
-                "duration_seconds": (
-                    ended_at - datetime.fromisoformat(first_start)
-                ).total_seconds(),
+                "duration_seconds": (ended_at - datetime.fromisoformat(first_start)).total_seconds(),
                 "status": "failed" if error is not None else "completed",
                 "output": output,
                 "error_type": type(error).__name__ if error is not None else None,
