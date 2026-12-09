@@ -25,6 +25,7 @@ from rich.table import Table
 
 from conductor.config.loader import load_config
 from conductor.engine.checkpoint import _conductor_run_dir
+from conductor.engine.run_records import record_terminal_run
 from conductor.engine.workflow import ExecutionPlan, WorkflowEngine
 from conductor.exceptions import WorkflowTerminated
 from conductor.mcp_auth import resolve_mcp_server_auth
@@ -1551,6 +1552,10 @@ async def run_workflow_async(
     emitter = WorkflowEventEmitter()
     event_log_subscriber: Any = None
     dashboard: Any = None
+    engine: WorkflowEngine | None = None
+    terminal_recorded = False
+    run_metadata: dict[str, Any] = {}
+    workflow_name = ""
 
     if web:
         from conductor.web.server import WebDashboard
@@ -1589,6 +1594,8 @@ async def run_workflow_async(
         # Merge CLI metadata on top of YAML-declared metadata
         if metadata:
             config.workflow.metadata.update(metadata)
+        run_metadata = dict(config.workflow.metadata)
+        workflow_name = config.workflow.name
 
         # Log workflow details
         verbose_log(f"Workflow: {config.workflow.name}")
@@ -1718,6 +1725,19 @@ async def run_workflow_async(
                 if listener is not None:
                     await listener.stop()
 
+            # Persist the outcome before waiting for dashboard clients to disconnect.
+            record_terminal_run(
+                subscriber=event_log_subscriber,
+                workflow_path=workflow_path,
+                workflow_name=workflow_name,
+                started_at=start_time,
+                output=result,
+                error=terminate_exc,
+                engine=engine,
+                metadata=run_metadata,
+            )
+            terminal_recorded = True
+
             # Log completion
             verbose_log_timing("Total workflow execution", time.time() - start_time)
             if terminate_exc is None:
@@ -1765,6 +1785,19 @@ async def run_workflow_async(
                 # and prints the structured termination message/output.
                 raise terminate_exc
             return result
+    except BaseException as exc:
+        if not terminal_recorded:
+            record_terminal_run(
+                subscriber=event_log_subscriber,
+                workflow_path=workflow_path,
+                workflow_name=workflow_name,
+                started_at=start_time,
+                output=exc.output if isinstance(exc, WorkflowTerminated) else {},
+                error=exc,
+                engine=engine,
+                metadata=run_metadata,
+            )
+        raise
     finally:
         # Clean up PID file if this is a background child process
         is_bg_child = os.environ.get("CONDUCTOR_WEB_BG") == "1"
@@ -2064,6 +2097,11 @@ async def resume_workflow_async(
     emitter = WorkflowEventEmitter()
     event_log_subscriber: Any = None
     dashboard: Any = None
+    engine: WorkflowEngine | None = None
+    terminal_recorded = False
+    run_metadata: dict[str, Any] = {}
+    workflow_name = ""
+    resolved_workflow_path: Path | None = None
 
     try:
         # Resolve checkpoint file
@@ -2118,6 +2156,8 @@ async def resume_workflow_async(
         # Merge CLI metadata on top of YAML-declared metadata (parity with run)
         if metadata:
             config.workflow.metadata.update(metadata)
+        run_metadata = dict(config.workflow.metadata)
+        workflow_name = config.workflow.name
 
         # Apply provider override if specified (parity with run).
         # See ``run_workflow_async`` for why we re-validate via assignment.
@@ -2319,6 +2359,19 @@ async def resume_workflow_async(
                 if listener is not None:
                     await listener.stop()
 
+            # Replace the earlier terminal record when the run ID is reused.
+            record_terminal_run(
+                subscriber=event_log_subscriber,
+                workflow_path=resolved_workflow_path,
+                workflow_name=workflow_name,
+                started_at=start_time,
+                output=result,
+                error=terminate_exc,
+                engine=engine,
+                metadata=run_metadata,
+            )
+            terminal_recorded = True
+
             # Log completion
             verbose_log_timing("Total resumed execution", time.time() - start_time)
             if terminate_exc is None:
@@ -2367,6 +2420,19 @@ async def resume_workflow_async(
             if terminate_exc is not None:
                 raise terminate_exc
             return result
+    except BaseException as exc:
+        if not terminal_recorded:
+            record_terminal_run(
+                subscriber=event_log_subscriber,
+                workflow_path=resolved_workflow_path,
+                workflow_name=workflow_name,
+                started_at=start_time,
+                output=exc.output if isinstance(exc, WorkflowTerminated) else {},
+                error=exc,
+                engine=engine,
+                metadata=run_metadata,
+            )
+        raise
     finally:
         # Clean up PID file if this is a background child process
         is_bg_child = os.environ.get("CONDUCTOR_WEB_BG") == "1"

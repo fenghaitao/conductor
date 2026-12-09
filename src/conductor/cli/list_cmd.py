@@ -20,6 +20,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from conductor.engine.checkpoint import CheckpointManager, _conductor_run_dir
+from conductor.engine.run_records import read_terminal_records
 
 logger = logging.getLogger("conductor.list")
 
@@ -249,7 +250,7 @@ def list_runs(
         int,
         typer.Option(
             "--recent",
-            help="Show the last N completed/failed runs from event logs.",
+            help="Show the last N runs from terminal records and legacy event logs.",
             min=0,
         ),
     ] = 0,
@@ -265,7 +266,7 @@ def list_runs(
 
     Without ``--recent``, shows only running workflows.
     With ``--recent N``, also shows the last N completed/failed runs
-    from event logs.
+    from terminal records, falling back to event logs for older runs.
     """
     # Running workflows table
     running_entries: list[dict[str, Any]] = []
@@ -359,7 +360,7 @@ def _scan_event_logs(
     running_run_ids: set[str],
     error_on_inaccessible: bool = False,
 ) -> list[dict[str, Any]]:
-    """Scan JSONL event log files and derive run history entries.
+    """Merge persisted terminal outcomes with legacy JSONL run history.
 
     Args:
         recent: Maximum number of entries to return.
@@ -400,14 +401,23 @@ def _scan_event_logs(
         logger.debug("Could not list event logs in %s", run_dir, exc_info=True)
         return []
 
-    entries: list[dict[str, Any]] = []
+    # A terminal record is authoritative for the last completed attempt.
+    # Do not re-parse its possibly large event log. Keep a live PID entry
+    # authoritative while that same run is active (e.g. during resume).
+    records = read_terminal_records(run_dir=run_dir)
+    recorded_ids = {record["run_id"] for record in records}
+    entries = [record for record in records if record["run_id"] not in running_run_ids]
+    legacy_count = 0
     for lf in log_files:
-        if len(entries) >= recent:
+        if legacy_count >= recent:
             break
+        if lf.stem.removesuffix(".events").rsplit("-", 1)[-1] in recorded_ids:
+            continue
         try:
             entry = _parse_event_log(lf, running_run_ids)
             if entry:
                 entries.append(entry)
+                legacy_count += 1
         except Exception:
             logger.debug("Could not parse event log: %s", lf, exc_info=True)
 
