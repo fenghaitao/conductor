@@ -245,6 +245,13 @@ Requires the `claude` CLI to be installed and authenticated. Install the SDK: `u
 
 The provider starts the `claude` CLI with `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`, so a pause longer than five minutes (a long build or test run) does not rewrite the whole prompt cache, and `CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000`, so sessions on 1M-context models compact at 400K tokens instead of near 1M. Models with a smaller window keep their own limit. A value you export yourself takes precedence.
 
+Agents get the CLI's full tool preset with permission prompts bypassed. To keep a run's agents to their inputs, set any of these before `conductor run`; they register an in-process PreToolUse hook for every tool, sub-agents included, and are saved in the checkpoint so `conductor resume` keeps them:
+
+- `CONDUCTOR_CLAUDE_AGENT_SDK_OFFLINE=1` denies `WebFetch`, `WebSearch`, MCP tools and `Bash` commands that reach the network (a URL, `curl`, `wget`, `ssh`, `gh`, `git fetch`/`pull`/`clone`/`push`, ...).
+- `CONDUCTOR_CLAUDE_AGENT_SDK_DENY_PATHS` (a JSON array of regular expressions) denies any tool call whose path, file, directory, cwd, command, URL or glob arguments match one of them.
+- `CONDUCTOR_CLAUDE_AGENT_SDK_ALLOW_COMMANDS` (a JSON array of regular expressions) exempts a `Bash` command from the offline check when the whole command matches and holds no shell operator; deny paths still apply.
+- `CONDUCTOR_CLAUDE_AGENT_SDK_GUARD_LOG` (a file path) appends one JSON line per checked call: the tool, its path-like arguments, the decision and the rule.
+
 **See also:** [Claude Documentation](docs/providers/claude.md) | [Provider Comparison](docs/providers/comparison.md) | [Migration Guide](docs/providers/migration.md)
 
 ### Using a Local / Custom LLM Endpoint (Ollama, vLLM, Azure OpenAI, ...)

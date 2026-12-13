@@ -201,6 +201,7 @@ async def create_provider(
                 model=default_model,
                 max_turns=max_agent_iterations,
                 max_session_seconds=max_session_seconds,
+                checkpoint_state=checkpoint_state,
             )
         case "codex":
             if not CODEX_SDK_AVAILABLE:

@@ -12,18 +12,24 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from conductor.exceptions import ProviderError
 from conductor.providers.base import AgentOutput, AgentProvider, EventCallback
 from conductor.providers.capabilities import ProviderCapabilities
+from conductor.providers.claude_agent_sdk_guard import ToolGuard
 
 if TYPE_CHECKING:
     from conductor.config.schema import AgentDef, OutputField
 
 try:
-    from claude_agent_sdk import ClaudeAgentOptions, query  # ty: ignore[unresolved-import]
+    from claude_agent_sdk import (  # ty: ignore[unresolved-import]
+        ClaudeAgentOptions,
+        HookMatcher,
+        query,
+    )
 
     CLAUDE_AGENT_SDK_AVAILABLE = True
 except ImportError:
     CLAUDE_AGENT_SDK_AVAILABLE = False
     query: Any = None
     ClaudeAgentOptions: Any = None
+    HookMatcher: Any = None
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +220,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
         model: str | None = None,
         max_turns: int | None = None,
         max_session_seconds: float | None = None,
+        checkpoint_state: dict[str, Any] | None = None,
     ) -> None:
         if not CLAUDE_AGENT_SDK_AVAILABLE:
             raise ProviderError(
@@ -226,6 +233,14 @@ class ClaudeAgentSdkProvider(AgentProvider):
         self._max_session_seconds = max_session_seconds
         self._session_ids: dict[str, str] = {}
         self._resume_session_ids: dict[str, str] = {}
+        # Opt-in run-scoped tool guard (see ``claude_agent_sdk_guard``); a
+        # resumed run keeps the settings it started with.
+        self._guard = ToolGuard.from_env(checkpoint_state)
+
+    def get_checkpoint_state(self) -> dict[str, dict[str, Any]]:
+        """Persist the tool-guard settings (never credentials) for resume."""
+        state = self._guard.state()
+        return {"claude-agent-sdk": state} if state else {}
 
     def get_session_ids(self) -> dict[str, str]:
         """Get tracked session IDs for all executed agents.
@@ -304,6 +319,14 @@ class ClaudeAgentSdkProvider(AgentProvider):
         # those fields is ever added to the options below.
         resume_session_id = self._resume_session_ids.get(agent.name)
 
+        # The opt-in tool guard: one callback for every tool (``matcher=None``).
+        # The CLI runs PreToolUse hooks even with permission prompts bypassed,
+        # and in the sub-agents it starts too.
+        hooks = (
+            {"PreToolUse": [HookMatcher(matcher=None, hooks=[self._guard.hook(agent.name)])]}
+            if self._guard.active and sdk_tools != []
+            else None
+        )
         options = ClaudeAgentOptions(
             model=model,
             system_prompt=agent.system_prompt,
@@ -314,6 +337,7 @@ class ClaudeAgentSdkProvider(AgentProvider):
             cwd=agent.working_dir,
             resume=resume_session_id,
             env=_cli_env_defaults(),
+            hooks=hooks,
         )
 
         content_parts: list[str] = []
