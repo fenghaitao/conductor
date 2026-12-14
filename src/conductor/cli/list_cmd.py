@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -286,6 +287,11 @@ def list_runs(
                 recent,
                 running_run_ids,
                 error_on_inaccessible=json_output,
+                running_started_at={
+                    rid: started
+                    for e in running_entries
+                    if (rid := e.get("run_id")) and isinstance(started := e.get("started_at"), str)
+                },
             )
         except OSError as exc:
             # In --json mode, inaccessible run history is a hard error
@@ -359,6 +365,7 @@ def _scan_event_logs(
     recent: int,
     running_run_ids: set[str],
     error_on_inaccessible: bool = False,
+    running_started_at: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge persisted terminal outcomes with legacy JSONL run history.
 
@@ -370,6 +377,10 @@ def _scan_event_logs(
             directory does not exist or cannot be listed. Used in
             ``--json`` mode to signal that the data source is broken
             rather than silently returning empty results.
+        running_started_at: Map of running run ID to the ISO-8601 time its
+            PID file was written. A terminal record is hidden only when
+            that live process started after the record ended (a resume in
+            progress), not while a finished run's dashboard is still open.
 
     Returns:
         List of run history dicts sorted by ``started_at`` descending,
@@ -406,7 +417,11 @@ def _scan_event_logs(
     # authoritative while that same run is active (e.g. during resume).
     records = read_terminal_records(run_dir=run_dir)
     recorded_ids = {record["run_id"] for record in records}
-    entries = [record for record in records if record["run_id"] not in running_run_ids]
+    entries = [
+        record
+        for record in records
+        if not _superseded_by_live_run(record, running_run_ids, running_started_at or {})
+    ]
     legacy_count = 0
     for lf in log_files:
         if legacy_count >= recent:
@@ -423,6 +438,30 @@ def _scan_event_logs(
 
     entries.sort(key=lambda e: e["started_at"], reverse=True)
     return entries[:recent]
+
+
+def _superseded_by_live_run(
+    record: dict[str, Any],
+    running_run_ids: set[str],
+    running_started_at: dict[str, str],
+) -> bool:
+    """Return True when a live process started after this record ended.
+
+    A background run keeps its PID file while its dashboard waits for
+    clients to disconnect, so a matching PID alone does not mean the
+    recorded outcome is stale. Only a process that started after the
+    record ended (i.e. a resume of the same run ID) supersedes it.
+    """
+    run_id = record["run_id"]
+    if run_id not in running_run_ids:
+        return False
+    started = running_started_at.get(run_id)
+    if started is None:
+        return False
+    try:
+        return datetime.fromisoformat(started) > datetime.fromisoformat(record["ended_at"])
+    except (TypeError, ValueError):
+        return False
 
 
 def _parse_event_log(log_file: Path, running_run_ids: set[str]) -> dict[str, Any] | None:

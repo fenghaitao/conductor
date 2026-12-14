@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -142,5 +143,121 @@ def test_record_write_failure_is_nonfatal(tmp_path: Path) -> None:
                 metadata={},
             )
         assert read_terminal_record(subscriber.run_id) is None
+    finally:
+        subscriber.close()
+
+
+def _write_record(run_id: str, *, ended_at: str) -> None:
+    write_terminal_record(
+        {
+            "schema_version": 1,
+            "run_id": run_id,
+            "workflow": "wf",
+            "started_at": "2026-12-14T00:00:00+00:00",
+            "ended_at": ended_at,
+            "status": "completed",
+        }
+    )
+
+
+def _list_recent_json(pid_entries: list[dict[str, object]]) -> list[dict[str, object]]:
+    with patch("conductor.cli.pid.read_pid_files", return_value=pid_entries):
+        result = CliRunner().invoke(app, ["list", "runs", "--recent", "5", "--json"])
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def _pid_entry(run_id: str, started_at: str) -> dict[str, object]:
+    return {
+        "run_id": run_id,
+        "pid": 1,
+        "port": 8080,
+        "workflow": "wf.yaml",
+        "started_at": started_at,
+    }
+
+
+def test_finished_run_stays_visible_while_its_dashboard_is_open() -> None:
+    # The bg child keeps its PID file until dashboard clients disconnect,
+    # so the outcome must still be listed for scripts polling completion.
+    _write_record("abcd1234", ended_at="2026-12-14T00:01:00+00:00")
+    entries = _list_recent_json([_pid_entry("abcd1234", "2026-12-13T23:59:00+00:00")])
+    statuses = [(e["run_id"], e["status"]) for e in entries]
+    assert ("abcd1234", "running") in statuses
+    assert ("abcd1234", "completed") in statuses
+
+
+def test_resume_in_progress_supersedes_previous_outcome() -> None:
+    _write_record("abcd1234", ended_at="2026-12-14T00:01:00+00:00")
+    entries = _list_recent_json([_pid_entry("abcd1234", "2026-12-14T00:05:00+00:00")])
+    assert [(e["run_id"], e["status"]) for e in entries] == [("abcd1234", "running")]
+
+
+def test_inherited_run_id_is_consumed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CONDUCTOR_RUN_ID", "abcdef01")
+    parent = EventLogSubscriber("parent")
+    try:
+        assert parent.run_id == "abcdef01"
+        # Subprocesses (e.g. a nested `conductor run` in a script step) must
+        # not inherit the parent's run id.
+        assert "CONDUCTOR_RUN_ID" not in os.environ
+    finally:
+        parent.close()
+
+
+def test_record_for_other_workflow_does_not_inherit_start_or_metadata(tmp_path: Path) -> None:
+    subscriber = EventLogSubscriber("test")
+    common = {"subscriber": subscriber, "workflow_name": "test", "engine": None, "output": {}}
+    try:
+        record_terminal_run(
+            **common,
+            workflow_path=tmp_path / "other.yaml",
+            started_at=time.time() - 100,
+            error=None,
+            metadata={"campaign_id": "other"},
+        )
+        record_terminal_run(
+            **common,
+            workflow_path=tmp_path / "wf.yaml",
+            started_at=time.time(),
+            error=None,
+            metadata={},
+        )
+        record = read_terminal_record(subscriber.run_id)
+        assert record is not None
+        assert record["started_at"] == record["attempt_started_at"]
+        assert record["metadata"] == {}
+    finally:
+        subscriber.close()
+
+
+def test_unpriced_agent_count_comes_from_agent_costs(tmp_path: Path) -> None:
+    subscriber = EventLogSubscriber("test")
+    engine = MagicMock()
+    engine.get_execution_summary.return_value = {
+        "usage": {
+            "total_tokens": 30,
+            "total_cost_usd": 0.2,
+            "agents": [
+                {"agent_name": "a", "cost_usd": 0.2},
+                {"agent_name": "b", "cost_usd": None},
+                {"agent_name": "c", "cost_usd": None},
+            ],
+        }
+    }
+    try:
+        record_terminal_run(
+            subscriber=subscriber,
+            workflow_path=tmp_path / "wf.yaml",
+            workflow_name="test",
+            started_at=time.time(),
+            output={},
+            error=None,
+            engine=engine,
+            metadata={},
+        )
+        record = read_terminal_record(subscriber.run_id)
+        assert record is not None
+        assert record["unpriced_agent_count"] == 2
     finally:
         subscriber.close()

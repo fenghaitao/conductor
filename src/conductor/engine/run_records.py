@@ -98,7 +98,13 @@ def record_terminal_run(
     if subscriber is None or workflow_path is None:
         return
     try:
+        resolved_path = str(workflow_path.resolve())
         previous = read_terminal_record(subscriber.run_id) or {}
+        if previous.get("workflow_path") != resolved_path:
+            # Only a resume of the same workflow continues an earlier record.
+            # A different workflow reusing the ID (e.g. an inherited
+            # ``CONDUCTOR_RUN_ID``) must not inherit its start time or metadata.
+            previous = {}
         attempt_start = datetime.fromtimestamp(started_at, tz=UTC).isoformat()
         first_start = previous.get("started_at") or attempt_start
         ended_at = datetime.now(UTC)
@@ -110,23 +116,30 @@ def record_terminal_run(
         prior_metadata = previous.get("metadata")
         merged_metadata = dict(prior_metadata) if isinstance(prior_metadata, dict) else {}
         merged_metadata.update(metadata)
+        agents = usage.get("agents")
+        unpriced_agent_count = sum(
+            1
+            for agent in (agents if isinstance(agents, list) else [])
+            if isinstance(agent, dict) and agent.get("cost_usd") is None
+        )
+        duration = (ended_at - datetime.fromisoformat(first_start)).total_seconds()
         write_terminal_record(
             {
                 "schema_version": 1,
                 "run_id": subscriber.run_id,
                 "workflow": workflow_name,
-                "workflow_path": str(workflow_path.resolve()),
+                "workflow_path": resolved_path,
                 "started_at": first_start,
                 "attempt_started_at": attempt_start,
                 "ended_at": ended_at.isoformat(),
-                "duration_seconds": (ended_at - datetime.fromisoformat(first_start)).total_seconds(),
+                "duration_seconds": duration,
                 "status": "failed" if error is not None else "completed",
                 "output": output,
                 "error_type": type(error).__name__ if error is not None else None,
                 "error_message": str(error) if error is not None else None,
                 "total_tokens": usage.get("total_tokens"),
                 "total_cost_usd": usage.get("total_cost_usd"),
-                "unpriced_agent_count": usage.get("unpriced_agent_count", 0),
+                "unpriced_agent_count": unpriced_agent_count,
                 "log_file": str(subscriber.path.resolve()),
                 "bg_stderr_log": os.environ.get("CONDUCTOR_BG_STDERR_LOG"),
                 "bg_stdout_log": os.environ.get("CONDUCTOR_BG_STDOUT_LOG"),

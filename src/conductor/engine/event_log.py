@@ -100,6 +100,11 @@ class EventLogSubscriber:
         of a single bg run share the same id in their filenames (see
         issue #116). Otherwise a fresh random id is generated.
         """
+        # Consume the parent-chosen run id exactly once. Leaving it in
+        # ``os.environ`` would leak it to every subprocess this run starts
+        # (script steps, provider CLIs), so a nested ``conductor run`` would
+        # reuse this run's id and overwrite its terminal record.
+        env_run_id = os.environ.pop("CONDUCTOR_RUN_ID", "")
         if (
             existing_path is not None
             and existing_run_id
@@ -127,7 +132,6 @@ class EventLogSubscriber:
         # and this child's ``.events.jsonl`` file share a run id in their
         # filenames and cross-correlate. Fall back to a fresh random id
         # otherwise. See issue #116.
-        env_run_id = os.environ.get("CONDUCTOR_RUN_ID", "")
         if env_run_id and _RUN_ID_PATTERN.fullmatch(env_run_id):
             self._run_id = env_run_id.lower()
         else:
