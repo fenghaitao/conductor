@@ -309,6 +309,34 @@ conductor validate <workflow.yaml>
 
 **Full CLI documentation:** [docs/cli-reference.md](docs/cli-reference.md)
 
+### Persistent run outcomes
+
+Every run or resume that establishes an event-log run ID writes a terminal
+outcome to `./tmp/terminal/<run_id>.json` (or
+`$CONDUCTOR_TMPDIR/terminal/<run_id>.json` when overridden).
+The record contains the workflow result, failure details, timestamps, available
+token/cost totals, workflow metadata, and a link to the replay event log.
+
+```bash
+conductor run workflow.yaml --metadata campaign_id=readiness-punit-456
+conductor list runs --recent 20 --json
+```
+
+Use generic workflow metadata to correlate execution IDs with application-level
+campaign records. The history command prefers terminal records and falls back
+to event logs for older runs. It does not need to parse the event log when a
+terminal record is available; a live background PID takes precedence over a
+prior terminal outcome. Resuming with the same event-log run ID replaces that
+record, retaining its original start time and metadata unless overwritten.
+Token totals are the engine's reported totals, not necessarily actual billing.
+
+Records are local diagnostic summaries, not checkpoints or deterministic replay
+inputs. A hard kill before the outcome is written can leave no terminal record.
+The records are retained until the runtime directory or its terminal files are
+cleaned up; no automatic pruning is introduced. Output and metadata may contain
+sensitive information, so protect the runtime directory and avoid putting
+secrets into metadata.
+
 ## Workflow Registries
 
 Conductor supports named workflow registries — GitHub repos or local directories
