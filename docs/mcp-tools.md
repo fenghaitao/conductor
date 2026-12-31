@@ -146,13 +146,21 @@ mcp_servers:
 
 ```yaml
 agents:
+  - name: planner
+    tools: []                   # Disable all built-in and MCP tools
+    prompt: "Create a plan..."
+
   - name: researcher
     tools:
       - web-search__search      # Only this MCP tool
     prompt: "Research the topic..."
 ```
 
-When an agent specifies a `tools` list, only matching MCP tools are included in its requests. If `tools` is omitted or `null`, all available tools are passed.
+Tool resolution follows three rules across providers:
+
+- `tools` omitted or `null`: the agent inherits the workflow-level `tools:` list, or the provider's full default + MCP catalog if workflow `tools:` is also omitted.
+- `tools: []`: the agent receives **no** tools (on Copilot, `available_tools: []` disables built-in tools as well as configured MCP servers; on Claude, no MCP tools are exposed or callable).
+- `tools: [...]`: only the listed tools are enabled. MCP entries (`<server>__<tool>`) are intersected with each server's own `tools:` allowlist (and validated against ambiguous server-name prefixes); on Copilot, non-MCP entries (such as `"view"`) are passed verbatim in `available_tools` while allowed MCP entries map to `mcp:<server>-<tool>` without enabling unlisted built-ins.
 
 ## Environment Variables
 
@@ -266,6 +274,24 @@ The Claude provider uses Conductor's built-in `MCPManager` to spawn and manage M
 - Runs an agentic loop: Claude decides when to call tools, Conductor executes them and returns results
 
 HTTP and SSE servers are not supported with the Claude provider. If configured, a warning is logged and the server is skipped.
+
+## Sub-Workflow Scoping & Checkpoint Resume
+
+### Sub-Workflow `runtime.mcp_servers`
+
+Sub-workflows invoked via `type: workflow` can declare their own `workflow.runtime.mcp_servers`:
+
+- **Scoped merge & override**: For the duration of the child execution, the child's `mcp_servers` are merged on top of the active parent scope. A child server with the same name as a parent server overrides the parent definition while the child runs, and the parent scope is automatically restored when the child finishes, fails, or is cancelled.
+- **Concurrency isolation**: Concurrent sub-workflows in `parallel` and `for_each` groups track their MCP scopes via `ContextVar`, so sibling executions never leak server definitions or OAuth headers into each other.
+- **Connection lifecycle**: `ClaudeProvider` borrows unchanged ancestor `stdio` MCP sessions from their owning scope and closes child-owned MCP servers as soon as the child scope exits (after draining any cancelled fail-fast sibling tasks).
+
+### Copilot Session Scoping on `conductor resume`
+
+When saving and resuming checkpoints with `CopilotProvider`:
+
+- Saved session IDs are scoped to the agent's full execution path (including nested `type: workflow` steps and `for_each` item keys/indices) and paired with a non-secret fingerprint of the effective MCP and tool allowlist configuration.
+- Credential values in server `headers` (such as refreshed OAuth `Bearer` tokens) and `env` variables are excluded from the fingerprint, so renewed tokens still resume the saved session while forwarding the fresh credentials to `resume_session`.
+- If the MCP server definitions, header/env key names, or tool allowlists changed since the checkpoint — or if the checkpoint was created before session fingerprinting was introduced — Conductor logs a warning and starts a fresh Copilot session rather than reusing a session with mismatched tools.
 
 ## Examples
 

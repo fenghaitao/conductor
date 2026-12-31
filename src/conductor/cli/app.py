@@ -553,6 +553,8 @@ def run(
         if e.suggestion:
             console.print(f"[dim]Suggestion: {e.suggestion}[/dim]")
         raise typer.Exit(code=1) from None
+    except asyncio.CancelledError:
+        raise typer.Exit(code=1) from None
     except Exception as e:
         print_error(e)
         raise typer.Exit(code=1) from None
@@ -995,6 +997,8 @@ def resume(
         console.print(f"[red]Workflow terminated[/red] at '{e.terminated_by}': {e.reason}")
         if e.suggestion:
             console.print(f"[dim]Suggestion: {e.suggestion}[/dim]")
+        raise typer.Exit(code=1) from None
+    except asyncio.CancelledError:
         raise typer.Exit(code=1) from None
     except Exception as e:
         print_error(e)

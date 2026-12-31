@@ -13,8 +13,11 @@ from pathlib import Path
 
 import pytest
 
+from conductor.cli.run import _build_mcp_servers
 from conductor.config.loader import load_config
 from conductor.engine.workflow import WorkflowEngine
+from conductor.executor.agent import resolve_agent_tools
+from conductor.providers.copilot import CopilotProvider
 
 
 class TestParallelExamples:
@@ -243,3 +246,26 @@ class TestExampleWorkflowsValidity:
         assert config.workflow.name is not None
         assert config.workflow.entry_point is not None
         assert len(config.agents) > 0
+
+    @pytest.mark.asyncio
+    async def test_research_assistant_exposes_configured_search_tools(self) -> None:
+        examples_dir = Path(__file__).parent.parent.parent / "examples"
+        config = load_config(examples_dir / "research-assistant.yaml")
+        provider = CopilotProvider(mcp_servers=await _build_mcp_servers(config))
+
+        for agent in config.agents:
+            options = provider._mcp_session_options(resolve_agent_tools(agent.tools, config.tools))
+            if agent.name == "researcher":
+                assert options["available_tools"] == [
+                    "mcp:web-search-search",
+                    "mcp:web-search-fetchWebContent",
+                ]
+                assert options["mcp_servers"]["web-search"]["tools"] == [
+                    "search",
+                    "fetchWebContent",
+                ]
+                assert "disabled_mcp_servers" not in options
+            else:
+                assert options["available_tools"] == []
+                assert "mcp_servers" not in options
+                assert options["disabled_mcp_servers"] == ["web-search"]

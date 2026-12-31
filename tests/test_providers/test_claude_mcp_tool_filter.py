@@ -1,9 +1,7 @@
 """Tests for MCP tool filtering in the Claude provider.
 
 Regression tests for:
-- https://github.com/microsoft/conductor/issues/37:
-  An empty tool_filter ([]) silently excludes all MCP tools because
-  `[] is not None` evaluates to True, causing every tool to be skipped.
+- An explicit empty MCP allowlist denies all tools; only None is unrestricted.
 - https://github.com/microsoft/conductor/issues/38:
   _execute_with_parse_recovery blocks MCP tool calls — it enters parse
   recovery instead of returning to the agentic loop when the API response
@@ -11,7 +9,7 @@ Regression tests for:
 """
 
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -71,15 +69,10 @@ class TestConvertMcpToolsFilter:
         result = provider._convert_mcp_tools_to_claude(tool_filter=None)
         assert len(result) == 3
 
-    def test_empty_list_filter_includes_all_tools(self) -> None:
-        """tool_filter=[] should include all MCP tools (no filtering).
-
-        Regression test for issue #37: empty list was treated as
-        'filter to nothing' instead of 'no filter applied'.
-        """
+    def test_empty_list_filter_excludes_all_tools(self) -> None:
         provider = _make_provider_with_mcp_tools(FAKE_MCP_TOOLS)
         result = provider._convert_mcp_tools_to_claude(tool_filter=[])
-        assert len(result) == 3
+        assert result == []
 
     def test_specific_filter_includes_only_matching_tools(self) -> None:
         """tool_filter=['name'] should include only matching tools."""
@@ -302,3 +295,35 @@ class TestParseRecoveryMcpPassthrough:
 
         # Should have called API 1 (initial) + 2 (recovery attempts) = 3 times
         assert provider._execute_api_call.call_count == 3
+
+
+@pytest.mark.parametrize("allowlist", [[], ["web_search__search"]])
+async def test_agentic_loop_rejects_mcp_calls_outside_agent_allowlist(allowlist: list[str]) -> None:
+    provider = _make_provider_with_mcp_tools(FAKE_MCP_TOOLS)
+    manager = provider._mcp_manager
+    assert manager is not None
+    api = AsyncMock(
+        side_effect=[
+            _make_response([_make_tool_use_block("filesystem__read_file")]),
+            _make_response([_make_text_block("No tools called")]),
+        ]
+    )
+    with (
+        patch.object(provider, "_execute_api_call", api),
+        patch.object(manager, "call_tool", new_callable=AsyncMock) as call_tool,
+    ):
+        await provider._execute_agentic_loop(
+            messages=[{"role": "user", "content": "Hello"}],
+            model="claude-3-5-sonnet-latest",
+            temperature=None,
+            max_tokens=8192,
+            tools=provider._convert_mcp_tools_to_claude(allowlist) or None,
+            output_schema=None,
+            has_output_schema=False,
+            mcp_tool_filter=allowlist,
+        )
+
+    call_tool.assert_not_awaited()
+    error = api.call_args.kwargs["messages"][-1]["content"][0]
+    assert error["is_error"] is True
+    assert "MCP tool is not allowed" in error["content"]

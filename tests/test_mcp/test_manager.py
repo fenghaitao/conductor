@@ -9,6 +9,8 @@ This module tests:
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -230,35 +232,19 @@ class TestMCPManagerConnectServer:
         mock_read_stream = MagicMock()
         mock_write_stream = MagicMock()
 
-        # Create a mock StdioServerParameters and stdio_client
-        mock_server_params = MagicMock()
-        mock_stdio_context = MagicMock()
-        mock_client_session = MagicMock()
+        @asynccontextmanager
+        async def mock_stdio_context(params: Any) -> Any:
+            yield mock_read_stream, mock_write_stream
 
-        # Patch all MCP SDK components
+        @asynccontextmanager
+        async def mock_session_context(read_stream: Any, write_stream: Any) -> Any:
+            yield mock_session
+
         with (
             patch("conductor.mcp.manager.MCP_SDK_AVAILABLE", True),
-            patch(
-                "conductor.mcp.manager.StdioServerParameters",
-                return_value=mock_server_params,
-            ),
-            patch(
-                "conductor.mcp.manager.stdio_client",
-                return_value=mock_stdio_context,
-            ),
-            patch(
-                "conductor.mcp.manager.ClientSession",
-                return_value=mock_client_session,
-            ),
+            patch("conductor.mcp.manager.stdio_client", mock_stdio_context),
+            patch("conductor.mcp.manager.ClientSession", mock_session_context),
         ):
-            # Override the exit stack to return our mocked transport and session
-            manager._exit_stack.enter_async_context = AsyncMock(
-                side_effect=[
-                    (mock_read_stream, mock_write_stream),
-                    mock_session,
-                ]
-            )
-
             tools = await manager.connect_server(
                 name="web-search",
                 command="npx",
@@ -277,3 +263,44 @@ class TestMCPManagerConnectServer:
         assert "web-search" in manager.sessions
         assert "web-search" in manager.tools
         assert manager.tool_to_server["web-search__search"] == "web-search"
+
+        await manager.close()
+        assert manager.sessions == {}
+
+    async def test_cancelled_connect_releases_partial_server(self, manager: Any) -> None:
+        ready = asyncio.Event()
+        blocked = asyncio.Event()
+        closed: list[str] = []
+
+        @asynccontextmanager
+        async def transport(params: Any) -> Any:
+            try:
+                yield None, None
+            finally:
+                closed.append("transport")
+
+        async def initialize() -> None:
+            ready.set()
+            await blocked.wait()
+
+        @asynccontextmanager
+        async def session(read_stream: Any, write_stream: Any) -> Any:
+            try:
+                yield MagicMock(initialize=initialize)
+            finally:
+                closed.append("session")
+
+        with (
+            patch("conductor.mcp.manager.stdio_client", transport),
+            patch("conductor.mcp.manager.ClientSession", session),
+        ):
+            task = asyncio.create_task(manager.connect_server("test", "unused"))
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=5)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        assert not manager.has_servers()
+        assert closed == ["session", "transport"]

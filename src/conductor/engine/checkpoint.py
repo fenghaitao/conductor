@@ -98,7 +98,8 @@ class CheckpointData:
         current_agent: Name of the agent that was executing when failure occurred.
         context: Serialized ``WorkflowContext`` state.
         limits: Serialized ``LimitEnforcer`` state.
-        copilot_session_ids: Mapping of agent names to provider session IDs.
+        copilot_session_ids: Provider session IDs and associated resume metadata,
+            keyed by agent name or, for nested Copilot agents, execution path.
             Despite the name (kept for on-disk back-compat), this is
             provider-agnostic — any provider whose class implements
             ``get_session_ids()`` / ``set_resume_session_ids()`` (currently
@@ -207,7 +208,7 @@ class CheckpointManager:
             current_agent: Name of the agent executing when the error occurred.
             error: The exception that triggered the checkpoint.
             inputs: Workflow inputs.
-            copilot_session_ids: Optional mapping of agent names to session IDs.
+            copilot_session_ids: Optional Copilot session IDs and associated resume metadata.
             system_metadata: Optional system metadata captured at workflow start.
             instructions_preamble: Optional workspace instructions preamble to persist.
             run_id: Original run identifier (from ``EventLogSubscriber``).

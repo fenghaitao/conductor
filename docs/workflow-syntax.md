@@ -476,6 +476,8 @@ routes:
 
 **Restrictions** — script steps cannot have `prompt`, `model`, `provider`, `tools`, `system_prompt`, or `options`. Script steps also cannot be used inside `parallel` groups or `for_each` groups.
 
+**Standard input & process-tree lifecycle** — script subprocesses inherit the engine's piped or typed `stdin` (`stdin=None`), while `stdout` and `stderr` are captured via pipes. On POSIX, scripts run in a detached session under a lifeline-pipe custodian in their own process group (so `/dev/tty` is not available to script steps). Background processes left running in a script step's process group stay alive across subsequent steps of the workflow run and are terminated when the workflow run or engine exits. On per-step timeout, workflow cancellation, or engine / engine-process-group termination (`SIGHUP`, `SIGTERM`, `SIGKILL` on POSIX via the lifeline-pipe custodian, and `taskkill /T /F` on Windows), Conductor immediately terminates the script process group and drains output pipes with a bounded timeout so orphaned descendants cannot hang cleanup.
+
 **Environment variable note** — values in `env` are passed as-is to the subprocess (they are not rendered as Jinja2 templates). Use `${VAR}` syntax in the workflow YAML loader if you need environment variable substitution in env values.
 
 ### Wait Steps
@@ -659,7 +661,7 @@ agents:
   - A local file path: `./research-pipeline.yaml` (resolved relative to the parent)
   - A configured registry reference: `qa-bot@team#v1.2.3` (see [Workflow Registry](design/registry.md))
   - An ad-hoc GitHub reference: `analysis@myorg/team-a#main` (owner/repo fetched directly from GitHub)
-- Sub-workflow inherits the parent's provider configuration
+- Sub-workflow inherits the parent's provider configuration. If the child workflow declares `runtime.mcp_servers` (or `runtime.skill_directories`), those settings are merged onto the active parent scope for the duration of that sub-workflow execution (child servers override same-named parent servers), isolated across concurrent `parallel`/`for_each` runs, and rolled back when the child exits.
 - Sub-workflow output is stored in context and accessible via `{{ agent_name.output.field }}`
 - Recursive composition is supported (sub-workflows can reference other sub-workflows) with a global depth limit of `MAX_SUBWORKFLOW_DEPTH = 10`
 - Self-referential sub-workflows (a workflow referencing itself) are allowed; depth is bounded by the global cap and the optional per-agent `max_depth` field
@@ -893,7 +895,7 @@ The following names cannot be used for the `as` parameter:
 
 ### Failure Modes
 
-- **`fail_fast`** (recommended): Stop immediately on first agent failure
+- **`fail_fast`** (recommended): Stop immediately on first agent failure — sibling tasks are cancelled once and their async `finally` cleanup (provider sessions, sub-workflow/MCP scopes) is drained under `asyncio.shield` before propagating the error or external cancellation
 - **`continue_on_error`**: Run all agents; proceed if at least one succeeds
 - **`all_or_nothing`**: Run all agents; fail if any agent fails
 
@@ -1121,15 +1123,22 @@ tools:
 
 ### Agent-level Tools
 
-Override or extend workflow tools:
+Restrict or disable tools for individual agents:
 
 ```yaml
 agents:
+  - name: planner
+    tools: []             # No built-in or MCP tools
+
   - name: researcher
     tools:
-      - web_search
-      - arxiv_search
+      - view
+      - web-search__search
 ```
+
+- `tools` omitted or `null`: inherits workflow-level `tools:` (or the provider's full default + MCP catalog when workflow `tools:` is omitted).
+- `tools: []`: grants **no** tools (disables built-in and MCP tools on Copilot via `available_tools: []`, and exposes no MCP tools on Claude).
+- `tools: [...]`: enables only the listed built-in tool names and `<server>__<tool>` MCP tools (intersected with each server's `tools:` filter).
 
 **Note**: Tool implementation depends on your provider. See provider documentation for available tools.
 

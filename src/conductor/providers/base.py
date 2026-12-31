@@ -11,7 +11,10 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, ClassVar
+
+from conductor.mcp.scopes import MCPServerScopes
 
 if TYPE_CHECKING:
     from conductor.config.schema import AgentDef
@@ -169,6 +172,11 @@ class AgentProvider(ABC):
     # __init_subclass__ enforces the override on every non-abstract
     # subclass at import time.
     CAPABILITIES: ClassVar[ProviderCapabilities | None] = None
+
+    @cached_property
+    def mcp_scopes(self) -> MCPServerScopes:
+        """MCP overrides for this provider, shared with its registry if it has one."""
+        return MCPServerScopes()
 
     def get_checkpoint_state(self) -> dict[str, dict[str, Any]]:
         """Return public resume settings, namespaced by provider type.

@@ -1,15 +1,7 @@
-"""Integration test for MCP tool filtering bug in a Claude workflow.
+"""Integration tests for Claude MCP allowlists through the workflow engine.
 
-Regression test for https://github.com/microsoft/conductor/issues/37:
-When a Claude workflow has mcp_servers configured but no workflow-level
-``tools:`` section, MCP tools are silently excluded from API requests.
-
-This test exercises the full path:
-  YAML workflow (mcp_servers, no tools:) → WorkflowEngine → AgentExecutor
-  → ClaudeProvider._execute_with_retry → _convert_mcp_tools_to_claude(tools=[])
-
-The bug causes ``tool_filter=[]`` to be treated as "include nothing" instead
-of "no filter — include all MCP tools".
+A workflow can expose MCP tools without declaring workflow-level tool names
+(issue #37). An agent that explicitly declares tools: [] still denies all MCP tools.
 """
 
 from __future__ import annotations
@@ -94,6 +86,7 @@ def _make_provider_with_mcp() -> ClaudeProvider:
     provider._mcp_servers_config = {
         "filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]},
     }
+    provider._mcp_initialized_servers = {None: set(provider._mcp_servers_config)}
 
     return provider
 
@@ -128,10 +121,7 @@ class TestMcpToolsReachApiInWorkflow:
     The common scenario: a workflow declares ``mcp_servers`` but has no
     ``tools:`` key.  WorkflowConfig.tools defaults to ``[]``, which flows
     through AgentExecutor → resolve_agent_tools → ClaudeProvider.execute
-    as ``tools=[]``.
-
-    The bug: ``_convert_mcp_tools_to_claude(tool_filter=[])`` treated
-    ``[]`` as "include nothing", silently dropping every MCP tool.
+    as ``tools=None`` unless the agent explicitly requests ``tools: []``.
     """
 
     @pytest.mark.asyncio
@@ -158,12 +148,12 @@ class TestMcpToolsReachApiInWorkflow:
             routes=[RouteDef(to="$end")],
         )
 
-        # Simulate what the engine does: tools=[] (no workflow tools defined)
+        # Omitted tools stay unrestricted when there are no workflow tools.
         await provider.execute(
             agent=agent,
             context={},
             rendered_prompt="Read the file at /tmp/test.txt",
-            tools=[],
+            tools=None,
         )
 
         # The tools list sent to the agentic loop must contain the MCP tools
@@ -183,7 +173,10 @@ class TestMcpToolsReachApiInWorkflow:
         assert len(tool_names) == 4  # 3 MCP + 1 emit_output
 
     @pytest.mark.asyncio
-    async def test_mcp_tools_included_in_full_workflow_engine_run(self, tmp_path) -> None:
+    @pytest.mark.parametrize("agent_tools", [None, []])
+    async def test_agent_allowlist_in_full_workflow_engine_run(
+        self, agent_tools: list[str] | None
+    ) -> None:
         """End-to-end: WorkflowEngine → AgentExecutor → ClaudeProvider with MCP.
 
         Wires up a real WorkflowConfig (no ``tools:`` section) and verifies
@@ -226,6 +219,7 @@ class TestMcpToolsReachApiInWorkflow:
                     name="reader",
                     model="claude-3-5-sonnet-latest",
                     prompt="Use read_file to read {{ workflow.input.path }}",
+                    tools=agent_tools,
                     output={"content": OutputField(type="string", description="File contents")},
                     routes=[RouteDef(to="$end")],
                 ),
@@ -242,16 +236,15 @@ class TestMcpToolsReachApiInWorkflow:
         # Verify the workflow completed
         assert result["content"] == "hello world"
 
-        # Verify MCP tools were included in the API call
+        # Explicit empty denies MCP tools but preserves structured output.
         api_tools = captured["tools"]
         assert api_tools is not None
 
         tool_names = {t["name"] for t in api_tools}
-        assert "filesystem__read_file" in tool_names, (
-            "MCP tool missing from API request — issue #37 regression"
-        )
-        assert "filesystem__write_file" in tool_names
-        assert "web_search__search" in tool_names
+        expected = {"emit_output"}
+        if agent_tools is None:
+            expected.update(tool["name"] for tool in FAKE_MCP_TOOLS)
+        assert tool_names == expected
 
     @pytest.mark.asyncio
     async def test_explicit_tool_filter_still_works(self) -> None:

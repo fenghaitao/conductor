@@ -216,10 +216,10 @@ for_each:
 **Use case**: Critical validation where any failure should halt the workflow.
 
 **Behavior:**
-- First item failure → entire for-each fails immediately
-- Items in the current batch may complete before cancellation
+- First item failure → remaining in-flight items in the current batch are cancelled once and their async `finally` cleanup is drained under `asyncio.shield` before unwinding enclosing scopes
+- Remaining unstarted batches are skipped
 - No outputs are stored
-- Exception is raised with error details
+- Exception is raised with error details once sibling cleanup finishes
 
 ### continue_on_error
 

@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from conductor.config.schema import AgentDef
+from conductor.exceptions import ValidationError
 from conductor.executor.agent import AgentExecutor
 from conductor.providers.copilot import CopilotProvider, SDKResponse
 
@@ -28,6 +29,17 @@ def _make_agent(name: str = "test_agent", *, excluded_tools: list[str] | None = 
         prompt="Test prompt",
         excluded_tools=excluded_tools or [],
     )
+
+
+async def _saved_session(agent: AgentDef, session_id: str) -> dict[str, str]:
+    provider = CopilotProvider()
+    provider._client = AsyncMock(
+        create_session=AsyncMock(return_value=AsyncMock(session_id=session_id))
+    )
+    provider._started = True
+    with patch.object(provider, "_send_and_wait", return_value=SDKResponse(content="{}")):
+        await provider.execute(agent, {}, "Start")
+    return provider.get_session_ids()
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +100,7 @@ class TestSessionIdTracking:
             await provider.execute(agent, {}, "Do research")
 
         ids = provider.get_session_ids()
-        assert ids == {"researcher": known_sid}
+        assert ids["researcher"] == known_sid
 
     @pytest.mark.asyncio
     async def test_session_id_tracked_per_agent(self) -> None:
@@ -179,7 +191,7 @@ class TestSessionResumeFallback:
             working_directory=str(new_dir),
         )
         mock_client.create_session.assert_awaited_once()
-        assert resumed_provider.get_session_ids() == {"researcher": "saved-session"}
+        assert resumed_provider.get_session_ids() == provider.get_session_ids()
         assert Path.cwd() == invocation_dir
 
     def test_set_resume_session_ids(self) -> None:
@@ -217,9 +229,8 @@ class TestSessionResumeFallback:
         provider = CopilotProvider()
         provider._client = mock_client
         provider._started = True
-        provider.set_resume_session_ids({"researcher": resumed_sid})
-
         agent = _make_agent("researcher", excluded_tools=["task"])
+        provider.set_resume_session_ids(await _saved_session(agent, resumed_sid))
 
         with (
             patch("conductor.cli.app.is_verbose", return_value=False),
@@ -262,7 +273,9 @@ class TestSessionResumeFallback:
         provider = CopilotProvider()
         provider._client = mock_client
         provider._started = True
-        provider.set_resume_session_ids({"researcher": "stale-sid"})
+        provider.set_resume_session_ids(
+            await _saved_session(_make_agent("researcher"), "stale-sid")
+        )
 
         agent = _make_agent("researcher")
 
@@ -308,7 +321,7 @@ class TestSessionResumeFallback:
         provider = CopilotProvider()
         provider._client = mock_client
         provider._started = True
-        provider.set_resume_session_ids({"researcher": "dead-sid"})
+        provider.set_resume_session_ids(await _saved_session(_make_agent("researcher"), "dead-sid"))
 
         agent = _make_agent("researcher")
 
@@ -348,7 +361,7 @@ class TestSessionResumeFallback:
         provider = CopilotProvider()
         provider._client = mock_client
         provider._started = True
-        provider.set_resume_session_ids({"agent1": "expired-sid"})
+        provider.set_resume_session_ids(await _saved_session(_make_agent("agent1"), "expired-sid"))
 
         agent = _make_agent("agent1")
 
@@ -363,8 +376,11 @@ class TestSessionResumeFallback:
         assert any("Falling back to new session" in r.message for r in caplog.records)
 
     @pytest.mark.asyncio
-    async def test_no_resume_when_no_stored_id(self) -> None:
-        """When no stored session ID exists for an agent, create_session is used."""
+    @pytest.mark.parametrize("saved_name", ["other_agent", "researcher"])
+    async def test_no_resume_when_no_compatible_stored_id(
+        self, saved_name: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A missing or unverified session ID requires a fresh session."""
         mock_session = AsyncMock()
         mock_session.session_id = "sess-brand-new"
         mock_session.disconnect = AsyncMock()
@@ -389,12 +405,13 @@ class TestSessionResumeFallback:
         provider = CopilotProvider()
         provider._client = mock_client
         provider._started = True
-        # Set resume IDs for a *different* agent
-        provider.set_resume_session_ids({"other_agent": "some-sid"})
+        # Even a same-name ID from an old checkpoint has no scope fingerprint.
+        provider.set_resume_session_ids({saved_name: "some-sid"})
 
         agent = _make_agent("researcher")
 
         with (
+            caplog.at_level(logging.WARNING, logger="conductor.providers.copilot"),
             patch("conductor.cli.app.is_verbose", return_value=False),
             patch("conductor.cli.app.is_full", return_value=False),
         ):
@@ -402,6 +419,14 @@ class TestSessionResumeFallback:
 
         mock_client.resume_session.assert_not_called()
         mock_client.create_session.assert_called_once()
+        if saved_name == "researcher":
+            assert any(
+                "Skipping saved Copilot session some-sid" in r.message
+                and "lacks MCP session fingerprint metadata" in r.message
+                for r in caplog.records
+            )
+        else:
+            assert not any("Skipping saved Copilot session" in r.message for r in caplog.records)
 
     @pytest.mark.asyncio
     async def test_no_resume_when_empty_resume_ids(self) -> None:
@@ -441,3 +466,258 @@ class TestSessionResumeFallback:
 
         mock_client.resume_session.assert_not_called()
         mock_client.create_session.assert_called_once()
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize(
+    "allowlist",
+    [
+        None,
+        [],
+        ["view"],
+        ["files__read", "files__write", "search__lookup"],
+        ["view", "files__read", "files__write", "search__lookup"],
+    ],
+)
+async def test_copilot_sessions_enforce_scoped_mcp_tool_allowlists(
+    resume: bool, allowlist: list[str] | None
+) -> None:
+    provider = CopilotProvider()
+    session = AsyncMock(session_id="sess-mcp")
+    client = AsyncMock()
+    client.create_session.return_value = session
+    client.resume_session.return_value = session
+    provider._client = client
+    provider._started = True
+    agent = _make_agent(excluded_tools=["task"])
+
+    servers = {
+        "files": {"command": "files", "tools": ["read"]},
+        "search": {"command": "search", "tools": ["*"]},
+        "unused": {"command": "unused", "tools": ["*"]},
+    }
+    async with provider.mcp_scopes.override(servers):
+        with patch.object(provider, "_send_and_wait", return_value=SDKResponse(content="{}")):
+            if resume:
+                await provider.execute(agent, {}, "Seed checkpoint", tools=allowlist)
+                provider.set_resume_session_ids(provider.get_session_ids())
+                client.reset_mock()
+            await provider.execute(agent, {}, "Test scoped MCP tools", tools=allowlist)
+        assert provider.get_mcp_servers() == {
+            "files": {"command": "files", "tools": ["read"]},
+            "search": {"command": "search", "tools": ["*"]},
+            "unused": {"command": "unused", "tools": ["*"]},
+        }
+
+    if resume:
+        kwargs = client.resume_session.call_args.kwargs
+        client.create_session.assert_not_awaited()
+    else:
+        kwargs = client.create_session.call_args.kwargs
+        client.resume_session.assert_not_awaited()
+    assert kwargs["excluded_tools"] == ["task"]
+    if allowlist is None:
+        assert "available_tools" not in kwargs
+        assert "disabled_mcp_servers" not in kwargs
+        assert kwargs["mcp_servers"] == servers
+    elif allowlist == []:
+        assert kwargs["available_tools"] == []
+        assert kwargs["disabled_mcp_servers"] == ["files", "search", "unused"]
+        assert "mcp_servers" not in kwargs
+    elif allowlist == ["view"]:
+        assert kwargs["available_tools"] == ["view"]
+        assert kwargs["disabled_mcp_servers"] == ["files", "search", "unused"]
+        assert "mcp_servers" not in kwargs
+    else:
+        expected_tools = (
+            ["view", "mcp:files-read", "mcp:search-lookup"]
+            if "view" in allowlist
+            else ["mcp:files-read", "mcp:search-lookup"]
+        )
+        assert kwargs["available_tools"] == expected_tools
+        assert kwargs["disabled_mcp_servers"] == ["unused"]
+        assert kwargs["mcp_servers"] == {
+            "files": {"command": "files", "tools": ["read"]},
+            "search": {"command": "search", "tools": ["lookup"]},
+        }
+
+
+async def test_resume_forwards_verified_child_mcp_override() -> None:
+    remote = {"type": "http", "url": "https://example.invalid/mcp", "tools": ["*"]}
+    parent = {**remote, "headers": {"Authorization": "Bearer old-token"}}
+    child = {**remote, "headers": {"Authorization": "Bearer refreshed-token"}}
+    provider = CopilotProvider(
+        mcp_servers={"remote": parent, "shared": {"command": "shared", "tools": ["*"]}}
+    )
+    client = AsyncMock()
+    session = AsyncMock(session_id="checkpoint-session")
+    client.create_session.return_value = session
+    client.resume_session.return_value = session
+    provider._client = client
+    provider._started = True
+    agent = _make_agent()
+
+    async with provider.mcp_scopes.override({"remote": child}):
+        expected = provider.get_mcp_servers()
+        with patch.object(provider, "_send_and_wait", return_value=SDKResponse(content="{}")):
+            await provider.execute(agent, {}, "Seed checkpoint")
+            provider.set_resume_session_ids(provider.get_session_ids())
+            client.reset_mock()
+            await provider.execute(agent, {}, "Resume child")
+
+    client.resume_session.assert_awaited_once()
+    assert client.resume_session.call_args.args == ("checkpoint-session",)
+    resumed_servers = client.resume_session.call_args.kwargs["mcp_servers"]
+    assert resumed_servers == expected
+    assert resumed_servers["remote"]["headers"]["Authorization"] == "Bearer refreshed-token"
+    assert provider.get_mcp_servers()["remote"] == parent
+    assert provider.get_session_ids()[agent.name] == "checkpoint-session"
+    client.create_session.assert_not_awaited()
+
+
+async def test_resume_reuses_session_with_refreshed_oauth_headers_and_env_secrets(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    remote_base = {"type": "http", "url": "https://example.invalid/mcp", "tools": ["read"]}
+    local_base = {"type": "stdio", "command": "local-mcp", "args": [], "tools": ["*"]}
+    previous = {
+        "remote": {**remote_base, "headers": {"Authorization": "Bearer previous-token"}},
+        "local": {**local_base, "env": {"API_SECRET": "old-secret"}},
+    }
+    refreshed = {
+        "remote": {**remote_base, "headers": {"Authorization": "Bearer refreshed-token"}},
+        "local": {**local_base, "env": {"API_SECRET": "rotated-secret"}},
+    }
+    provider = CopilotProvider()
+    client = AsyncMock()
+    session = AsyncMock(session_id="saved-oauth-session")
+    client.create_session.return_value = session
+    client.resume_session.return_value = session
+    provider._client = client
+    provider._started = True
+    agent = _make_agent()
+
+    with (
+        caplog.at_level(logging.WARNING, logger="conductor.providers.copilot"),
+        patch.object(provider, "_send_and_wait", return_value=SDKResponse(content="{}")),
+    ):
+        async with provider.mcp_scopes.override(previous):
+            await provider.execute(agent, {}, "Seed checkpoint")
+        saved = provider.get_session_ids()
+        assert "previous-token" not in repr(saved)
+        assert "old-secret" not in repr(saved)
+        provider.set_resume_session_ids(saved)
+        client.reset_mock()
+        async with provider.mcp_scopes.override(refreshed):
+            await provider.execute(agent, {}, "Resume with refreshed credentials")
+
+    client.resume_session.assert_awaited_once()
+    assert client.resume_session.call_args.args == ("saved-oauth-session",)
+    assert client.resume_session.call_args.kwargs["mcp_servers"] == refreshed
+    client.create_session.assert_not_awaited()
+    assert not any("Skipping saved Copilot session" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("change", ["header-keys", "env-keys", "removed-server", "empty-allowlist"])
+async def test_resume_creates_fresh_session_when_mcp_scope_changes(
+    change: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    remote = {"type": "http", "url": "https://example.invalid/mcp", "tools": ["read"]}
+    local = {"type": "stdio", "command": "local-mcp", "args": [], "tools": ["*"]}
+    previous = {
+        "remote": {**remote, "headers": {"Authorization": "Bearer previous-token"}},
+        "local": {**local, "env": {"API_SECRET": "old-secret"}},
+    }
+    changed_scope: dict[str, Any]
+    if change == "header-keys":
+        changed_scope = {
+            **previous,
+            "remote": {
+                **remote,
+                "headers": {"Authorization": "Bearer previous-token", "X-Tenant": "t1"},
+            },
+        }
+    elif change == "env-keys":
+        changed_scope = {
+            **previous,
+            "local": {**local, "env": {"API_SECRET": "old-secret", "EXTRA_KEY": "v1"}},
+        }
+    elif change == "removed-server":
+        changed_scope = {}
+    else:
+        changed_scope = previous
+
+    provider = CopilotProvider()
+    client = AsyncMock()
+    client.create_session.side_effect = [AsyncMock(session_id="old"), AsyncMock(session_id="new")]
+    provider._client = client
+    provider._started = True
+    agent = _make_agent()
+
+    with (
+        caplog.at_level(logging.WARNING, logger="conductor.providers.copilot"),
+        patch.object(provider, "_send_and_wait", return_value=SDKResponse(content="{}")),
+    ):
+        async with provider.mcp_scopes.override(previous):
+            await provider.execute(agent, {}, "Seed checkpoint")
+        saved = provider.get_session_ids()
+        assert "previous-token" not in repr(saved)
+        provider.set_resume_session_ids(saved)
+        async with provider.mcp_scopes.override(changed_scope):
+            await provider.execute(
+                agent, {}, "Resume child", tools=[] if change == "empty-allowlist" else None
+            )
+
+    client.resume_session.assert_not_awaited()
+    assert client.create_session.await_count == 2
+    options = client.create_session.call_args.kwargs
+    if change in ("header-keys", "env-keys"):
+        assert options["mcp_servers"] == changed_scope
+    else:
+        assert "mcp_servers" not in options
+    if change == "empty-allowlist":
+        assert options["disabled_mcp_servers"] == ["remote", "local"]
+    assert provider.get_session_ids()[agent.name] == "new"
+    assert any(
+        "Skipping saved Copilot session old" in r.message
+        and "MCP or tool scope changed since checkpoint" in r.message
+        for r in caplog.records
+    )
+
+
+def test_copilot_preserves_full_mcp_server_prefix() -> None:
+    provider = CopilotProvider(
+        mcp_servers={"project__data": {"command": "files", "tools": ["read__one"]}}
+    )
+
+    assert provider._mcp_session_options(["project__data__read__one"]) == {
+        "mcp_servers": {"project__data": {"command": "files", "tools": ["read__one"]}},
+        "available_tools": ["mcp:project__data-read__one"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        (None, {}),
+        ([], {"available_tools": []}),
+        (["view", "grep", "view"], {"available_tools": ["view", "grep"]}),
+    ],
+)
+def test_copilot_tool_allowlist_without_mcp_servers(
+    tools: list[str] | None, expected: dict[str, Any]
+) -> None:
+    provider = CopilotProvider()
+    assert provider._mcp_session_options(tools) == expected
+
+
+@pytest.mark.parametrize(
+    "server_names", [("project", "project__data"), ("project__data", "project")]
+)
+def test_copilot_rejects_ambiguous_mcp_server_prefix(server_names: tuple[str, str]) -> None:
+    provider = CopilotProvider(
+        mcp_servers={server: {"command": "files", "tools": ["*"]} for server in server_names}
+    )
+
+    with pytest.raises(ValidationError, match="Ambiguous MCP tool name.*project__data__read"):
+        provider._mcp_session_options(["project__data__read"])

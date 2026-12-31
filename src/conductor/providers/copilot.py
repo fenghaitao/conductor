@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from conductor.providers._routing import endpoint_requires_bearer_auth
 from conductor.providers.base import AgentOutput, AgentProvider, EventCallback, match_model_id
 from conductor.providers.capabilities import ProviderCapabilities
 from conductor.providers.reasoning import ReasoningEffort, resolve_reasoning_effort
+from conductor.providers.session_context import current_session_path
 
 if TYPE_CHECKING:
     from copilot.session import PermissionInvocation
@@ -34,6 +36,45 @@ if TYPE_CHECKING:
     from conductor.config.schema import AgentDef, OutputField, ProviderSettings
 
 logger = logging.getLogger(__name__)
+
+_SESSION_PATH_PREFIX = "__conductor:session_path:"
+_MCP_FINGERPRINT_PREFIX = "__conductor:mcp_fingerprint_v1:"
+
+
+def _checkpoint_session_key(agent_name: str) -> str:
+    path = current_session_path()
+    if not path and not agent_name.startswith("__conductor:"):
+        return agent_name
+    return _SESSION_PATH_PREFIX + json.dumps((*path, ("agent", agent_name)))
+
+
+def _sanitize_mcp_options_for_fingerprint(options: dict[str, Any]) -> dict[str, Any]:
+    """Strip secret header/env values while preserving server identity and key names."""
+    sanitized = dict(options)
+    servers = options.get("mcp_servers")
+    if isinstance(servers, dict):
+        redacted_servers: dict[str, Any] = {}
+        for server_name, server_cfg in servers.items():
+            if isinstance(server_cfg, dict):
+                cfg_copy = dict(server_cfg)
+                if isinstance(cfg_copy.get("headers"), dict):
+                    cfg_copy["headers"] = sorted(cfg_copy["headers"].keys())
+                if isinstance(cfg_copy.get("env"), dict):
+                    cfg_copy["env"] = sorted(cfg_copy["env"].keys())
+                redacted_servers[server_name] = cfg_copy
+            else:
+                redacted_servers[server_name] = server_cfg
+        sanitized["mcp_servers"] = redacted_servers
+    return sanitized
+
+
+def _mcp_session_fingerprint(options: dict[str, Any], excluded_tools: list[str]) -> str:
+    # Exclude credential values (OAuth headers and env secrets) so token renewal
+    # still resumes the saved session while scope/server/tool changes invalidate it.
+    sanitized = _sanitize_mcp_options_for_fingerprint(options)
+    data = json.dumps([sanitized, excluded_tools], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
+
 
 # Events that should NOT reset the idle-detection clock. These are internal
 # bookkeeping / lifecycle events that can fire continuously (e.g. during stuck
@@ -357,6 +398,10 @@ class CopilotProvider(AgentProvider):
     def get_skill_directories(self) -> list[str]:
         """Return the current skill directories list."""
         return list(self._skill_directories)
+
+    def get_mcp_servers(self) -> dict[str, Any]:
+        """Return the MCP configuration for the current execution."""
+        return self.mcp_scopes.resolve(self._mcp_servers)
 
     def set_skill_directories(self, dirs: list[str]) -> None:
         """Replace the skill directories list.
@@ -799,6 +844,69 @@ class CopilotProvider(AgentProvider):
             is_retryable=False,
         )
 
+    def _mcp_session_options(self, tools: list[str] | None) -> dict[str, Any]:
+        """Resolve Copilot session tool and MCP server allowlist options."""
+        servers = self.get_mcp_servers()
+        if tools is None:
+            return {"mcp_servers": servers} if servers else {}
+
+        requested: dict[str, list[str]] = {}
+        parsed_entries: list[tuple[str | None, str]] = []
+        for qualified_name in dict.fromkeys(tools):
+            matches = [
+                server
+                for server in servers
+                if qualified_name.startswith(f"{server}__")
+                and len(qualified_name) > len(server) + 2
+            ]
+            if len(matches) > 1:
+                candidates = ", ".join(repr(server) for server in matches)
+                raise ValidationError(
+                    f"Ambiguous MCP tool name {qualified_name!r}; matches servers {candidates}",
+                    suggestion="Rename one of the MCP servers to give its tools a unique prefix.",
+                )
+            if not matches:
+                parsed_entries.append((None, qualified_name))
+                continue
+            server = matches[0]
+            name = qualified_name.removeprefix(f"{server}__")
+            if name != "*":
+                requested.setdefault(server, []).append(name)
+                parsed_entries.append((server, name))
+
+        configured: dict[str, Any] = {}
+        allowed_by_server: dict[str, set[str]] = {}
+        disabled: list[str] = []
+        for server, config in servers.items():
+            server_tools = config.get("tools", ["*"])
+            allowed = [
+                name
+                for name in requested.get(server, [])
+                if "*" in server_tools or name in server_tools
+            ]
+            if allowed:
+                configured[server] = {**config, "tools": allowed}
+                allowed_by_server[server] = set(allowed)
+            else:
+                disabled.append(server)
+
+        enabled: list[str] = []
+        for server, name in parsed_entries:
+            if server is None:
+                enabled.append(name)
+            elif name in allowed_by_server.get(server, ()):
+                # Copilot names MCP tools with a hyphen, not the workflow separator.
+                enabled.append(f"mcp:{server}-{name}")
+
+        # A resident resume can retain already-loaded servers, so also restrict
+        # the SDK tool catalog rather than relying on server startup alone.
+        options: dict[str, Any] = {"available_tools": enabled}
+        if configured:
+            options["mcp_servers"] = configured
+        if disabled:
+            options["disabled_mcp_servers"] = disabled
+        return options
+
     async def _execute_sdk_call(
         self,
         agent: AgentDef,
@@ -893,9 +1001,8 @@ class CopilotProvider(AgentProvider):
                     self._temperature,
                 )
 
-            # Add MCP servers if configured
-            if self._mcp_servers:
-                session_kwargs["mcp_servers"] = self._mcp_servers
+            mcp_options = self._mcp_session_options(tools)
+            session_kwargs.update(mcp_options)
 
             # Add skill directories if configured
             if self._skill_directories:
@@ -932,10 +1039,32 @@ class CopilotProvider(AgentProvider):
                     model,
                 )
 
-            # Attempt to resume a previous session if one exists for this agent
+            # Only resume a session saved for this exact execution path and MCP catalog.
+            # Older checkpoints lack scope metadata; their IDs cannot safely be reused
+            # even for an empty current scope (which cannot clear resident MCP servers).
+            session_key = _checkpoint_session_key(agent.name)
+            fingerprint_key = _MCP_FINGERPRINT_PREFIX + session_key
+            fingerprint = _mcp_session_fingerprint(
+                mcp_options, session_kwargs.get("excluded_tools", [])
+            )
             session: Any = None
-            resume_sid = self._resume_session_ids.get(agent.name)
-            if resume_sid is not None:
+            resume_sid = self._resume_session_ids.get(session_key)
+            saved_fingerprint = self._resume_session_ids.get(fingerprint_key)
+            if resume_sid is not None and saved_fingerprint is None:
+                logger.warning(
+                    "Skipping saved Copilot session %s for agent '%s': "
+                    "checkpoint lacks MCP session fingerprint metadata; starting a fresh session.",
+                    resume_sid,
+                    agent.name,
+                )
+            elif resume_sid is not None and saved_fingerprint != fingerprint:
+                logger.warning(
+                    "Skipping saved Copilot session %s for agent '%s': "
+                    "MCP or tool scope changed since checkpoint; starting a fresh session.",
+                    resume_sid,
+                    agent.name,
+                )
+            elif resume_sid is not None:
                 try:
                     resume_kwargs: dict[str, Any] = {
                         "on_permission_request": self._default_permission_handler,
@@ -943,6 +1072,9 @@ class CopilotProvider(AgentProvider):
                     }
                     if agent.excluded_tools:
                         resume_kwargs["excluded_tools"] = list(agent.excluded_tools)
+                    # Use this execution's MCP settings, including fresh OAuth
+                    # headers and the agent's resolved tool allowlist.
+                    resume_kwargs.update(mcp_options)
                     session = await self._client.resume_session(resume_sid, **resume_kwargs)
                     logger.info(f"Resumed Copilot session {resume_sid} for agent '{agent.name}'")
                 except Exception as exc:
@@ -959,7 +1091,8 @@ class CopilotProvider(AgentProvider):
             # Track session ID for checkpoint persistence
             sid = getattr(session, "session_id", None)
             if sid is not None:
-                self._session_ids[agent.name] = sid
+                self._session_ids[session_key] = sid
+                self._session_ids[fingerprint_key] = fingerprint
 
             # Capture verbose state before callback (contextvars don't propagate to sync callbacks)
             from conductor.cli.app import is_full, is_verbose
@@ -2519,12 +2652,12 @@ class CopilotProvider(AgentProvider):
     def get_session_ids(self) -> dict[str, str]:
         """Get tracked session IDs for all executed agents.
 
-        Returns a copy of the mapping from agent name to Copilot session ID.
+        Returns a copy of the mapping from execution path to Copilot session ID.
         Session IDs are captured after ``create_session()`` and remain valid
         even after ``session.destroy()`` (which only releases local resources).
 
         Returns:
-            Dict mapping agent names to their Copilot session IDs.
+            Session IDs and their MCP scope fingerprints.
         """
         return self._session_ids.copy()
 
@@ -2536,7 +2669,7 @@ class CopilotProvider(AgentProvider):
         before falling back to ``create_session()``.
 
         Args:
-            ids: Mapping of agent names to session IDs from a checkpoint.
+            ids: Session IDs and companion metadata from a checkpoint.
         """
         self._resume_session_ids = dict(ids)
 

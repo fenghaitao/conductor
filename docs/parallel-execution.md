@@ -153,8 +153,8 @@ agents:
 **Use case**: Critical validations where any failure should stop the workflow.
 
 **Behavior**:
-- First agent failure cancels remaining agents
-- Exception is raised immediately
+- First agent failure (or external group cancellation) cancels running sibling tasks once and drains their async `finally` cleanup under `asyncio.shield` before unwinding enclosing scopes
+- Exception is raised once sibling cleanup finishes
 - No outputs are stored
 
 ### continue_on_error

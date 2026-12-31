@@ -6,11 +6,14 @@ provider instances with lazy instantiation and caching.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from typing import TYPE_CHECKING, Any, Literal
 
 from conductor.exceptions import CheckpointError
+from conductor.mcp.scopes import MCPServerScopes
 from conductor.providers.base import AgentProvider
+from conductor.providers.capabilities import get_capabilities, validate_mcp_support
 from conductor.providers.factory import create_provider
 
 if TYPE_CHECKING:
@@ -64,8 +67,10 @@ class ProviderRegistry:
         """
         self._config = config
         self._mcp_servers = mcp_servers
+        self.mcp_scopes = MCPServerScopes()
         self._skill_directories = skill_directories
         self._providers: dict[ProviderType, AgentProvider] = {}
+        self._provider_locks: dict[ProviderType, asyncio.Lock] = {}
         self._default_provider_type: ProviderType = config.workflow.runtime.provider.name
         self._resume_session_ids: dict[str, str] = {}
         self._checkpoint_state: dict[str, dict[str, Any]] = {}
@@ -119,9 +124,21 @@ class ProviderRegistry:
         Raises:
             ProviderError: If provider creation fails.
         """
+        mcp_servers = self.get_mcp_servers()
+        if mcp_servers:
+            validate_mcp_support(provider_type, get_capabilities(provider_type), mcp_servers)
+
         if provider_type in self._providers:
             return self._providers[provider_type]
 
+        # Concurrent first users should share one provider, not construct two
+        # providers and leave the registry owning only the last one created.
+        async with self._provider_locks.setdefault(provider_type, asyncio.Lock()):
+            if provider_type not in self._providers:
+                self._providers[provider_type] = await self._create_provider(provider_type)
+            return self._providers[provider_type]
+
+    async def _create_provider(self, provider_type: ProviderType) -> AgentProvider:
         # Create the provider with runtime config
         runtime = self._config.workflow.runtime
         # Only forward structured provider settings to the matching
@@ -171,7 +188,7 @@ class ProviderRegistry:
         if self._resume_session_ids:
             self._apply_resume_session_ids(provider_type, provider)
 
-        self._providers[provider_type] = provider
+        provider.mcp_scopes = self.mcp_scopes
         return provider
 
     async def close(self) -> None:
@@ -243,7 +260,9 @@ class ProviderRegistry:
         sessions: dict[str, str] = {}
         owners: dict[str, str] = {}
         for provider_type, provider in self._providers.items():
-            get_ids = getattr(provider, "get_session_ids", None)
+            get_ids = getattr(provider, "get_active_session_ids", None)
+            if not callable(get_ids):
+                get_ids = getattr(provider, "get_session_ids", None)
             if not callable(get_ids):
                 continue
             for agent_name, session_id in get_ids().items():
@@ -281,3 +300,7 @@ class ProviderRegistry:
         self._resume_session_ids = dict(ids)
         for provider_type, provider in self._providers.items():
             self._apply_resume_session_ids(provider_type, provider)
+
+    def get_mcp_servers(self) -> dict[str, Any]:
+        """Return the registry MCP configuration for the current execution."""
+        return self.mcp_scopes.resolve(self._mcp_servers)

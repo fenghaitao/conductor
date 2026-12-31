@@ -51,8 +51,7 @@ def resolve_agent_tools(
       to [] silently strips providers whose "no allowlist" default differs from
       their "explicit empty allowlist" default (e.g. claude-agent-sdk grants its
       full `claude_code` preset only for tools=None, and disables all tools for
-      tools=[]). Providers that ignore the distinction (e.g. Copilot, which
-      never reads this list) are unaffected either way.
+      tools=[]).
     - agent_tools=[] (empty list): Agent gets NO tools
     - agent_tools=[list]: Agent gets only specified tools (must be subset of workflow)
 
