@@ -25,7 +25,11 @@ from rich.table import Table
 
 from conductor.config.loader import load_config
 from conductor.engine.checkpoint import _conductor_run_dir
-from conductor.engine.workflow import ExecutionPlan, WorkflowEngine
+from conductor.engine.workflow import (
+    ExecutionPlan,
+    WorkflowEngine,
+    _posix_termination_signal_scope,
+)
 from conductor.exceptions import WorkflowTerminated
 from conductor.mcp_auth import resolve_mcp_server_auth
 from conductor.providers.registry import ProviderRegistry
@@ -1551,6 +1555,8 @@ async def run_workflow_async(
     emitter = WorkflowEventEmitter()
     event_log_subscriber: Any = None
     dashboard: Any = None
+    signal_stack = contextlib.ExitStack()
+    signal_stack.enter_context(_posix_termination_signal_scope())
 
     if web:
         from conductor.web.server import WebDashboard
@@ -1786,6 +1792,7 @@ async def run_workflow_async(
         if log_file is not None and _file_console is not None:
             _verbose_console.print(f"[dim]Log written to: {log_file}[/dim]")
         close_file_logging()
+        signal_stack.close()
 
 
 def format_routes(routes: list[dict[str, Any]]) -> str:
@@ -2064,6 +2071,8 @@ async def resume_workflow_async(
     emitter = WorkflowEventEmitter()
     event_log_subscriber: Any = None
     dashboard: Any = None
+    signal_stack = contextlib.ExitStack()
+    signal_stack.enter_context(_posix_termination_signal_scope())
 
     try:
         # Resolve checkpoint file
@@ -2388,6 +2397,7 @@ async def resume_workflow_async(
         if log_file is not None and _file_console is not None:
             _verbose_console.print(f"[dim]Log written to: {log_file}[/dim]")
         close_file_logging()
+        signal_stack.close()
 
 
 async def _build_mcp_servers(config: Any) -> dict[str, Any] | None:

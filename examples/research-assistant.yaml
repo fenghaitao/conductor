@@ -40,7 +40,7 @@ workflow:
           MODE: stdio
           DEFAULT_SEARCH_ENGINE: duckduckgo
           ALLOWED_SEARCH_ENGINES: duckduckgo,brave,exa
-        tools: ["search"]
+        tools: ["search", "fetchWebContent"]
 
   context:
     mode: explicit  # Only declared inputs are available
@@ -51,9 +51,8 @@ workflow:
 
 # Workflow-level tools available to agents
 tools:
-  - web_search
-  - document_retrieval
-  - citation_lookup
+  - web-search__search
+  - web-search__fetchWebContent
 
 agents:
   - name: planner
@@ -97,8 +96,8 @@ agents:
       - workflow.input.topic
       - planner.output
     tools:
-      - web_search
-      - document_retrieval
+      - web-search__search
+      - web-search__fetchWebContent
     system_prompt: |
       You are a thorough researcher. Use the available tools to gather 
       information relevant to the research plan.
@@ -110,7 +109,7 @@ agents:
       Research Plan:
       {{ planner.output.plan | json }}
 
-      Use the web_search and document_retrieval tools to find relevant information.
+      Use web-search__search to find sources and web-search__fetchWebContent to read them.
       Focus on answering the key questions identified in the plan.
     output:
       findings:
@@ -136,8 +135,7 @@ agents:
       - workflow.input.topic
       - planner.output
       - researcher.output
-    tools:
-      - citation_lookup
+    tools: []  # Cite the sources already gathered by the researcher
     prompt: |
       Synthesize the following research findings into a comprehensive report:
 
@@ -159,7 +157,7 @@ agents:
       2. Key findings
       3. Analysis
       4. Conclusions
-      5. References
+      5. References drawn from the sources above
     output:
       report:
         type: string

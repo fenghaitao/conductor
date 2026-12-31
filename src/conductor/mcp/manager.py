@@ -9,8 +9,8 @@ This module provides the MCPManager class that handles:
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from contextlib import AsyncExitStack
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -67,8 +67,7 @@ class MCPManager:
         self.sessions: dict[str, ClientSession] = {}
         self.tools: dict[str, list[dict[str, Any]]] = {}  # server -> tools
         self.tool_to_server: dict[str, str] = {}  # prefixed_name -> server
-        self._exit_stack = AsyncExitStack()
-        self._initialized = False
+        self._owned_servers: list[tuple[asyncio.Event, asyncio.Task[None]]] = []
 
     async def connect_server(
         self,
@@ -77,6 +76,7 @@ class MCPManager:
         args: list[str] | None = None,
         env: dict[str, str] | None = None,
         timeout: int | None = None,
+        tool_allowlist: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Connect to an MCP server and return its tools.
 
@@ -89,6 +89,7 @@ class MCPManager:
             args: Command arguments.
             env: Environment variables for the server process.
             timeout: Connection timeout in seconds (not currently used).
+            tool_allowlist: Allowed unprefixed tool names. None or "*" allows all.
 
         Returns:
             List of tool definitions from this server. Each tool dict contains:
@@ -113,48 +114,83 @@ class MCPManager:
             env=env,
         )
 
+        stop = asyncio.Event()
+        ready: asyncio.Future[tuple[ClientSession, list[dict[str, Any]]]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        task = asyncio.create_task(self._run_server(name, server_params, ready, stop))
         try:
-            # Enter the stdio_client context
-            transport = await self._exit_stack.enter_async_context(stdio_client(server_params))
-            read_stream, write_stream = transport
+            session, tools = await ready
+        except BaseException:
+            # Even a partially established connection must finish unwinding
+            # before its caller can leave the workflow scope.
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        self._owned_servers.append((stop, task))
+        if tool_allowlist is not None and "*" not in tool_allowlist:
+            tools = [tool for tool in tools if tool["original_name"] in tool_allowlist]
+        self._register_server(name, session, tools)
+        return tools
 
-            # Create and initialize session
-            session = await self._exit_stack.enter_async_context(
-                ClientSession(read_stream, write_stream)
-            )
-            await session.initialize()
+    @staticmethod
+    async def _run_server(
+        name: str,
+        server_params: StdioServerParameters,
+        ready: asyncio.Future[tuple[ClientSession, list[dict[str, Any]]]],
+        stop: asyncio.Event,
+    ) -> None:
+        # The MCP SDK uses AnyIO cancel scopes: enter and exit the transport
+        # and session in the same task, even when an agent task starts a server
+        # and the workflow task later closes it.
+        try:
+            async with (
+                stdio_client(server_params) as (read_stream, write_stream),
+                ClientSession(read_stream, write_stream) as session,
+            ):
+                await session.initialize()
+                response = await session.list_tools()
+                tools = [
+                    {
+                        "name": f"{name}__{tool.name}",
+                        "description": tool.description or "",
+                        "input_schema": tool.inputSchema,
+                        "server": name,
+                        "original_name": tool.name,
+                    }
+                    for tool in response.tools
+                ]
+                logger.info("Connected to MCP server %r with %d tools", name, len(tools))
+                if ready.cancelled():
+                    return
+                ready.set_result((session, tools))
+                await stop.wait()
+        except asyncio.CancelledError:
+            ready.cancel()
+            raise
+        except Exception as exc:
+            if not ready.done():
+                error = RuntimeError(f"Failed to connect to MCP server {name!r}: {exc}")
+                error.__cause__ = exc
+                ready.set_exception(error)
+            else:
+                logger.warning("Error closing MCP server %r: %s", name, exc)
 
-            self.sessions[name] = session
-            self._initialized = True
+    def _register_server(
+        self, name: str, session: ClientSession, tools: list[dict[str, Any]]
+    ) -> None:
+        self.sessions[name] = session
+        self.tools[name] = tools
+        for tool in tools:
+            self.tool_to_server[tool["name"]] = name
 
-            # Fetch and store tools
-            response = await session.list_tools()
-            tools: list[dict[str, Any]] = []
-
-            for tool in response.tools:
-                # Prefix tool name with server name to avoid collisions
-                prefixed_name = f"{name}__{tool.name}"
-                tool_def = {
-                    "name": prefixed_name,
-                    "description": tool.description or "",
-                    "input_schema": tool.inputSchema,
-                    "server": name,
-                    "original_name": tool.name,
-                }
-                tools.append(tool_def)
-                self.tool_to_server[prefixed_name] = name
-
-            self.tools[name] = tools
-            logger.info(
-                f"Connected to MCP server '{name}' with {len(tools)} tools: "
-                f"{[t['original_name'] for t in tools]}"
-            )
-
-            return tools
-
-        except Exception as e:
-            logger.error(f"Failed to connect to MCP server '{name}': {e}")
-            raise RuntimeError(f"Failed to connect to MCP server '{name}': {e}") from e
+    def borrow_server(self, parent: MCPManager, name: str) -> bool:
+        """Expose an already connected parent server without taking ownership."""
+        session = parent.sessions.get(name)
+        if session is None:
+            return False
+        self._register_server(name, session, parent.tools[name])
+        return True
 
     async def call_tool(
         self,
@@ -255,24 +291,12 @@ class MCPManager:
         return len(self.sessions) > 0
 
     async def close(self) -> None:
-        """Close all server connections and clean up resources.
-
-        This method should be called when the manager is no longer needed.
-        It properly closes all stdio connections and cleans up internal state.
-        """
-        if not self._initialized:
-            return
-
-        logger.debug(f"Closing {len(self.sessions)} MCP server connection(s)")
-
-        try:
-            await self._exit_stack.aclose()
-        except Exception as e:
-            logger.warning(f"Error closing MCP connections: {e}")
-
+        """Close owned connections and forget any borrowed ones."""
+        owned, self._owned_servers = self._owned_servers, []
         self.sessions.clear()
         self.tools.clear()
         self.tool_to_server.clear()
-        self._initialized = False
-
-        logger.debug("MCP manager closed")
+        for stop, _ in owned:
+            stop.set()
+        if owned:
+            await asyncio.gather(*(task for _, task in owned), return_exceptions=True)

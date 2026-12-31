@@ -11,12 +11,16 @@ import contextlib
 import copy
 import json
 import logging
+import os
+import signal
 import sys
+import threading
 import time as _time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from weakref import WeakSet
 
 from conductor.duration import parse_duration
 from conductor.engine.checkpoint import CheckpointManager
@@ -49,7 +53,7 @@ from conductor.executor.questions import (
     normalize_source_questions,
     resolve_inline_questions,
 )
-from conductor.executor.script import ScriptExecutor, ScriptOutput
+from conductor.executor.script import ScriptExecutor, ScriptOutput, script_lifeline_scope
 from conductor.executor.set_step import (
     SetExecutor,
     SetOutput,
@@ -65,6 +69,8 @@ from conductor.gates.human import (
 )
 from conductor.gates.interrupt import InterruptAction, InterruptHandler, InterruptResult
 from conductor.providers.base import AgentOutput
+from conductor.providers.capabilities import validate_mcp_support
+from conductor.providers.session_context import session_path_segment
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +80,102 @@ MAX_SUBWORKFLOW_DEPTH = 10
 
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator
+
     from conductor.config.schema import AgentDef, ForEachDef, ParallelGroup, WorkflowConfig
     from conductor.interrupt.listener import KeyboardListener
     from conductor.providers.base import AgentProvider
     from conductor.providers.registry import ProviderRegistry
     from conductor.web.server import WebDashboard
+
+
+_ACTIVE_SIGNAL_LOOPS: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
+
+
+@contextlib.contextmanager
+def _posix_termination_signal_scope() -> Iterator[list[int]]:
+    """Cancel the current asyncio task on POSIX SIGHUP or SIGTERM.
+
+    Re-entrant per event loop so nested CLI -> engine -> sub-workflow scopes
+    install handlers only once at the outermost task boundary and restore the
+    previous signal dispositions on exit. Signals configured as ``SIG_IGN`` (for
+    example under ``nohup``) or owned by an embedding host are left untouched.
+    """
+    received: list[int] = []
+    if os.name != "posix" or threading.current_thread() is not threading.main_thread():
+        yield received
+        return
+
+    try:
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task(loop)
+    except RuntimeError:
+        yield received
+        return
+
+    if task is None or loop in _ACTIVE_SIGNAL_LOOPS:
+        yield received
+        return
+
+    installed: list[tuple[signal.Signals, Any]] = []
+    for sig_name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            prev = signal.getsignal(sig)
+        except (OSError, ValueError):
+            continue
+        if prev == signal.SIG_IGN:
+            continue
+        if prev != signal.SIG_DFL and getattr(prev, "__name__", None) != "_sigterm_handler":
+            continue
+
+        def _handle(signum: signal.Signals = sig) -> None:
+            received.append(int(signum))
+            if not task.done() and task.cancelling() == 0:
+                task.cancel()
+
+        try:
+            loop.add_signal_handler(sig, _handle)
+        except (NotImplementedError, RuntimeError, OSError, ValueError):
+            continue
+        installed.append((sig, prev))
+
+    _ACTIVE_SIGNAL_LOOPS.add(loop)
+    try:
+        yield received
+    finally:
+        _ACTIVE_SIGNAL_LOOPS.discard(loop)
+        for sig, prev in installed:
+            with contextlib.suppress(NotImplementedError, RuntimeError, OSError, ValueError):
+                loop.remove_signal_handler(sig)
+            if prev != signal.SIG_DFL:
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(sig, prev)
+
+
+async def _gather_fail_fast[T](coroutines: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
+    """Cancel and drain siblings before unwinding the enclosing workflow scope."""
+    tasks = [asyncio.create_task(coroutine) for coroutine in coroutines]
+    if not tasks:
+        return []
+    inner = asyncio.gather(*tasks)
+    try:
+        return await asyncio.shield(inner)
+    except BaseException:
+        inner.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
+        for task in tasks:
+            if not task.done() and task.cancelling() == 0:
+                task.cancel()
+        cleanup = asyncio.gather(*tasks, return_exceptions=True)
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                logger.debug("Suppressing repeat cancellation while draining fail-fast group tasks")
+        cleanup.result()
+        raise
 
 
 @dataclass
@@ -1223,25 +1320,10 @@ class WorkflowEngine:
         return resolved
 
     def _apply_skill_directories_to_providers(
-        self,
-        skill_dirs: list[str],
-    ) -> dict[Any, list[str]]:
-        """Temporarily augment active providers with additional skill directories.
-
-        Merges ``skill_dirs`` into each active provider's skill directories
-        (deduplicating). Returns a snapshot of the original directories per
-        provider so the caller can restore them after the child engine finishes.
-
-        Args:
-            skill_dirs: Resolved absolute skill directory paths to add.
-
-        Returns:
-            Dict mapping provider instances to their original skill_directories
-            (for restoration after the child engine completes).
-        """
-        originals: dict[Any, list[str]] = {}
+        self, skill_dirs: list[str], cleanup: contextlib.AsyncExitStack
+    ) -> None:
+        """Augment active providers with skills, registering rollback before mutation."""
         providers: list[Any] = []
-
         if self._registry is not None:
             providers.extend(self._registry.get_active_providers().values())
         elif self._single_provider is not None:
@@ -1252,28 +1334,47 @@ class WorkflowEngine:
                 provider, "set_skill_directories"
             ):
                 current = provider.get_skill_directories()
-                originals[provider] = current
-                # Merge: parent dirs + child dirs, deduplicating while preserving order
-                merged = list(current)
-                for d in skill_dirs:
-                    if d not in merged:
-                        merged.append(d)
-                provider.set_skill_directories(merged)
+                cleanup.callback(provider.set_skill_directories, current)
+                provider.set_skill_directories(list(dict.fromkeys([*current, *skill_dirs])))
 
-        return originals
-
-    @staticmethod
-    def _restore_skill_directories(
-        originals: dict[Any, list[str]],
-    ) -> None:
-        """Restore providers' skill_directories to their original state.
+    async def _resolve_subworkflow_mcp_servers(
+        self,
+        sub_config: Any,
+    ) -> dict[str, Any] | None:
+        """Resolve ``runtime.mcp_servers`` from a sub-workflow configuration.
 
         Args:
-            originals: Mapping from provider to original skill_directories list
-                       (as returned by ``_apply_skill_directories_to_providers``).
+            sub_config: Loaded sub-workflow :class:`WorkflowConfig`.
+
+        Returns:
+            SDK-ready MCP server mapping, or ``None`` if none declared.
         """
-        for provider, original_dirs in originals.items():
-            provider.set_skill_directories(original_dirs)
+        if not sub_config.workflow.runtime.mcp_servers:
+            return None
+        from conductor.cli.run import _build_mcp_servers
+
+        resolved = await _build_mcp_servers(sub_config)
+        if resolved:
+            logger.debug("Sub-workflow MCP servers resolved: %s", list(resolved.keys()))
+        return resolved
+
+    @contextlib.asynccontextmanager
+    async def _subworkflow_runtime(
+        self, sub_config: WorkflowConfig, sub_path: Path
+    ) -> AsyncIterator[None]:
+        """Apply child runtime settings and roll them back even if setup fails."""
+        skill_dirs = self._resolve_subworkflow_skill_directories(sub_config, sub_path)
+        mcp_servers = await self._resolve_subworkflow_mcp_servers(sub_config)
+        if self._registry is None and self._single_provider is not None:
+            provider = self._single_provider
+            validate_mcp_support(type(provider).__name__, provider.CAPABILITIES, mcp_servers)
+        async with contextlib.AsyncExitStack() as cleanup:
+            if skill_dirs:
+                self._apply_skill_directories_to_providers(skill_dirs, cleanup)
+            provider_source = self._registry or self._single_provider
+            if mcp_servers and provider_source is not None:
+                await cleanup.enter_async_context(provider_source.mcp_scopes.override(mcp_servers))
+            yield
 
     async def _resolve_subworkflow_path(
         self,
@@ -1523,18 +1624,8 @@ class WorkflowEngine:
             instructions_preamble=child_preamble,
         )
 
-        # Resolve and apply sub-workflow's skill_directories (if any) before running.
-        # These are merged into active providers for the duration of the child run,
-        # then restored so the parent's subsequent agents use original directories.
-        sub_skill_dirs = self._resolve_subworkflow_skill_directories(sub_config, sub_path)
-        originals: dict[Any, list[str]] = {}
-        if sub_skill_dirs:
-            originals = self._apply_skill_directories_to_providers(sub_skill_dirs)
-        try:
+        async with self._subworkflow_runtime(sub_config, sub_path):
             return await self._run_child_engine(child_engine, sub_inputs, agent)
-        finally:
-            if originals:
-                self._restore_skill_directories(originals)
 
     async def _execute_subworkflow_with_inputs(
         self,
@@ -1651,18 +1742,10 @@ class WorkflowEngine:
 
         child_engine = WorkflowEngine(**child_engine_kwargs)
 
-        # Resolve and apply sub-workflow's skill_directories (if any) before running.
-        sub_skill_dirs = self._resolve_subworkflow_skill_directories(sub_config, sub_path)
-        originals: dict[Any, list[str]] = {}
-        if sub_skill_dirs:
-            originals = self._apply_skill_directories_to_providers(sub_skill_dirs)
-        try:
+        async with self._subworkflow_runtime(sub_config, sub_path):
             output = await self._run_child_engine(child_engine, sub_inputs, agent)
             usage = child_engine.usage_tracker.get_summary()
             return output, usage
-        finally:
-            if originals:
-                self._restore_skill_directories(originals)
 
     async def _run_child_engine(
         self,
@@ -1704,7 +1787,8 @@ class WorkflowEngine:
             The child workflow's final output dict.
         """
         try:
-            return await child_engine.run(sub_inputs)
+            with session_path_segment("child", agent.name):
+                return await child_engine.run(sub_inputs)
         except WorkflowTerminated as exc:
             # Convert to SubworkflowTerminatedError so the parent's outer
             # handler treats this as a normal sub-workflow failure (parent's
@@ -2458,6 +2542,9 @@ class WorkflowEngine:
         Returns:
             Final output dict built from output templates.
         """
+        signal_stack = contextlib.ExitStack()
+        signal_stack.enter_context(_posix_termination_signal_scope())
+        signal_stack.enter_context(script_lifeline_scope())
         try:
             async with self.limits.timeout_context():
                 # Emit workflow_started before the execution loop.
@@ -3602,6 +3689,8 @@ class WorkflowEngine:
                     file=sys.stderr,
                 )
             raise
+        finally:
+            signal_stack.close()
 
     # Type-appropriate zero values for optional inputs with no declared default.
     # Using None causes templates to render "None" instead of empty string,
@@ -4506,10 +4595,7 @@ class WorkflowEngine:
         if parallel_group.failure_mode == "fail_fast":
             # Fail immediately on first error
             try:
-                results = await asyncio.gather(
-                    *[execute_single_agent(agent) for agent in agents],
-                    return_exceptions=False,
-                )
+                results = await _gather_fail_fast(execute_single_agent(agent) for agent in agents)
                 # All succeeded
                 for agent_name, output_content in results:
                     parallel_output.outputs[agent_name] = output_content
@@ -4755,6 +4841,11 @@ class WorkflowEngine:
             item_keys = [str(i) for i in range(len(items))]
 
         async def execute_single_item(item: Any, index: int, key: str) -> tuple[str, Any]:
+            # key_by values need not be unique. Keep the original index too.
+            with session_path_segment("for_each", for_each_group.name, key, index):
+                return await execute_item(item, index, key)
+
+        async def execute_item(item: Any, index: int, key: str) -> tuple[str, Any]:
             """Execute a single for-each item with injected loop variables.
 
             Returns:
@@ -4979,19 +5070,17 @@ class WorkflowEngine:
             if for_each_group.failure_mode == "fail_fast":
                 # Fail immediately on first error
                 try:
-                    results = await asyncio.gather(
-                        *[
-                            execute_single_item(item, batch_start_idx + i, batch_keys[i])
-                            for i, item in enumerate(batch_items)
-                        ],
-                        return_exceptions=False,
+                    results = await _gather_fail_fast(
+                        execute_single_item(item, batch_start_idx + i, batch_keys[i])
+                        for i, item in enumerate(batch_items)
                     )
                     # All succeeded - store outputs
+                    outputs = for_each_output.outputs
                     for item_key, output_content in results:
-                        if for_each_group.key_by:
-                            for_each_output.outputs[item_key] = output_content
+                        if isinstance(outputs, dict):
+                            outputs[item_key] = output_content
                         else:
-                            for_each_output.outputs.append(output_content)  # type: ignore[union-attr]
+                            outputs.append(output_content)
 
                 except Exception as e:
                     # Extract item key from wrapped exception

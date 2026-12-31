@@ -47,6 +47,7 @@ from conductor.providers.reasoning import (
 if TYPE_CHECKING:
     from conductor.config.schema import AgentDef, OutputField
     from conductor.mcp.manager import MCPManager
+    from conductor.mcp.scopes import MCPServerScope
 
 # Try to import the Anthropic SDK
 try:
@@ -279,6 +280,10 @@ class ClaudeProvider(AgentProvider):
         # MCP server configuration for tool support
         self._mcp_servers_config = mcp_servers
         self._mcp_manager: MCPManager | None = None
+        self._scoped_mcp_managers: dict[MCPServerScope, MCPManager] = {}
+        self._mcp_initialized_servers: dict[MCPServerScope | None, set[str]] = {}
+        self._mcp_lock = asyncio.Lock()
+        self._scoped_mcp_locks: dict[MCPServerScope, asyncio.Lock] = {}
 
         # Cache of model_id -> max_input_tokens populated lazily on first
         # get_max_prompt_tokens() call. Guarded by an asyncio.Lock to avoid
@@ -550,20 +555,38 @@ class ClaudeProvider(AgentProvider):
         matched_id = match_model_id(model, cache.keys())
         return cache.get(matched_id) if matched_id is not None else None
 
+    def get_mcp_servers(self) -> dict[str, Any]:
+        """Return the MCP configuration for the current execution."""
+        return self._mcp_servers_for_scope(self.mcp_scopes.current)
+
+    def _mcp_servers_for_scope(self, scope: MCPServerScope | None) -> dict[str, Any]:
+        return {**(self._mcp_servers_config or {}), **(scope.overrides if scope else {})}
+
+    def _active_mcp_manager(self) -> MCPManager | None:
+        return self._mcp_manager_for_scope(self.mcp_scopes.current)
+
+    def _mcp_manager_for_scope(self, scope: MCPServerScope | None) -> MCPManager | None:
+        return self._mcp_manager if scope is None else self._scoped_mcp_managers.get(scope)
+
+    async def _close_scoped_mcp_manager(self, scope: MCPServerScope) -> None:
+        self._mcp_initialized_servers.pop(scope, None)
+        await self._scoped_mcp_managers.pop(scope).close()
+
+    def _mcp_init_lock(self, scope: MCPServerScope | None) -> asyncio.Lock:
+        if scope is None:
+            return self._mcp_lock
+        lock = self._scoped_mcp_locks.get(scope)
+        if lock is None:
+            lock = self._scoped_mcp_locks[scope] = asyncio.Lock()
+            scope.cleanup.callback(self._scoped_mcp_locks.pop, scope)
+        return lock
+
     async def _ensure_mcp_connected(self) -> None:
-        """Connect to MCP servers if configured.
-
-        This method lazily initializes MCP connections on first use.
-        It creates an MCPManager instance and connects to all configured
-        MCP servers.
-        """
-        # Skip if already initialized or no servers configured
-        if self._mcp_manager is not None:
-            return
-        if not self._mcp_servers_config:
+        """Connect to the configured servers once per execution scope."""
+        if not (servers := self.get_mcp_servers()):
             return
 
-        from conductor.mcp.manager import MCP_SDK_AVAILABLE, MCPManager
+        from conductor.mcp.manager import MCP_SDK_AVAILABLE
 
         if not MCP_SDK_AVAILABLE:
             logger.warning(
@@ -572,28 +595,75 @@ class ClaudeProvider(AgentProvider):
             )
             return
 
-        self._mcp_manager = MCPManager()
+        await self._initialize_mcp_scope(self.mcp_scopes.current, servers)
 
-        for name, config in self._mcp_servers_config.items():
-            server_type = config.get("type", "stdio")
-            if server_type == "stdio":
-                try:
-                    await self._mcp_manager.connect_server(
-                        name=name,
-                        command=config["command"],
-                        args=config.get("args", []),
-                        env=config.get("env"),
-                        timeout=config.get("timeout"),
-                    )
-                    logger.info(f"Connected to MCP server '{name}'")
-                except Exception as e:
-                    logger.error(f"Failed to connect to MCP server '{name}': {e}")
-                    # Continue with other servers
-            else:
-                logger.warning(
-                    f"MCP server '{name}' has unsupported type '{server_type}' "
-                    "(Claude provider only supports 'stdio')"
+    async def _initialize_mcp_scope(
+        self, scope: MCPServerScope | None, servers: dict[str, Any]
+    ) -> MCPManager:
+        """Initialize just the requested servers, borrowing unchanged ancestor sessions."""
+        from conductor.mcp.manager import MCPManager
+
+        manager = self._mcp_manager_for_scope(scope)
+        initialized = self._mcp_initialized_servers.get(scope)
+        if manager is not None and initialized is not None and servers.keys() <= initialized:
+            return manager
+
+        async with self._mcp_init_lock(scope):
+            manager = self._mcp_manager_for_scope(scope)
+            if manager is None:
+                manager = MCPManager()
+                if scope is None:
+                    self._mcp_manager = manager
+                else:
+                    self._scoped_mcp_managers[scope] = manager
+                    scope.cleanup.push_async_callback(self._close_scoped_mcp_manager, scope)
+            initialized = self._mcp_initialized_servers.setdefault(scope, set())
+            pending = {name: config for name, config in servers.items() if name not in initialized}
+
+            inherited = {}
+            parent_manager = None
+            if scope is not None and pending:
+                parent_servers = self._mcp_servers_for_scope(scope.parent)
+                inherited = {
+                    name: config
+                    for name, config in pending.items()
+                    if name in parent_servers and config == parent_servers[name]
+                }
+                if inherited:
+                    parent_manager = await self._initialize_mcp_scope(scope.parent, inherited)
+
+            for name, config in pending.items():
+                if parent_manager is not None and name in inherited:
+                    # Even a failed connection belongs to the owning scope; do not
+                    # reopen it in a shorter-lived descendant.
+                    manager.borrow_server(parent_manager, name)
+                else:
+                    await self._connect_mcp_server(manager, name, config)
+                initialized.add(name)
+            return manager
+
+    async def _connect_mcp_server(
+        self, manager: MCPManager, name: str, config: dict[str, Any]
+    ) -> None:
+        server_type = config.get("type", "stdio")
+        if server_type == "stdio":
+            try:
+                await manager.connect_server(
+                    name=name,
+                    command=config["command"],
+                    args=config.get("args", []),
+                    env=config.get("env"),
+                    timeout=config.get("timeout"),
+                    tool_allowlist=config.get("tools"),
                 )
+                logger.info(f"Connected to MCP server '{name}'")
+            except Exception as e:
+                logger.error(f"Failed to connect to MCP server '{name}': {e}")
+        else:
+            logger.warning(
+                f"MCP server '{name}' has unsupported type '{server_type}' "
+                "(Claude provider only supports 'stdio')"
+            )
 
     def _convert_mcp_tools_to_claude(
         self,
@@ -608,13 +678,14 @@ class ClaudeProvider(AgentProvider):
         Returns:
             List of tool definitions in Claude's expected format.
         """
-        if not self._mcp_manager:
+        manager = self._active_mcp_manager()
+        if manager is None:
             return []
 
         claude_tools: list[dict[str, Any]] = []
-        for tool in self._mcp_manager.get_all_tools():
+        for tool in manager.get_all_tools():
             # Apply filter if specified
-            if tool_filter and tool["name"] not in tool_filter:
+            if tool_filter is not None and tool["name"] not in tool_filter:
                 continue
 
             claude_tools.append(
@@ -633,6 +704,7 @@ class ClaudeProvider(AgentProvider):
         if self._mcp_manager is not None:
             await self._mcp_manager.close()
             self._mcp_manager = None
+            self._mcp_initialized_servers.pop(None, None)
             logger.debug("MCP manager closed")
 
         if self._client is not None:
@@ -1050,7 +1122,8 @@ class ClaudeProvider(AgentProvider):
             )
 
         # Add MCP tools if available
-        if self._mcp_manager and self._mcp_manager.has_servers():
+        manager = self._active_mcp_manager()
+        if manager is not None and manager.has_servers():
             mcp_tools = self._convert_mcp_tools_to_claude(tools)  # tools is the filter
             all_tools.extend(mcp_tools)
             if mcp_tools:
@@ -1078,6 +1151,7 @@ class ClaudeProvider(AgentProvider):
                     interrupt_signal=interrupt_signal,
                     event_callback=event_callback,
                     thinking=thinking,
+                    mcp_tool_filter=tools,
                 )
 
                 # Handle partial output from mid-agent interrupt
@@ -1432,6 +1506,7 @@ class ClaudeProvider(AgentProvider):
         interrupt_signal: asyncio.Event | None = None,
         event_callback: EventCallback | None = None,
         thinking: dict[str, Any] | None = None,
+        mcp_tool_filter: list[str] | None = None,
     ) -> tuple[ClaudeResponse, int | None, bool]:
         """Execute an agentic loop that handles MCP tool calls.
 
@@ -1451,6 +1526,7 @@ class ClaudeProvider(AgentProvider):
             temperature: Temperature setting.
             max_tokens: Maximum output tokens.
             tools: Tool definitions (emit_output + MCP tools).
+            mcp_tool_filter: Allowed MCP tool names, or None for unrestricted use.
             output_schema: Expected output schema.
             has_output_schema: Whether agent has output schema defined.
             max_iterations: Maximum number of tool-use iterations to prevent infinite loops.
@@ -1652,7 +1728,8 @@ class ClaudeProvider(AgentProvider):
                 # No MCP tools to execute
                 return response, total_tokens, False
 
-            if not self._mcp_manager:
+            manager = self._active_mcp_manager()
+            if manager is None:
                 logger.warning(
                     f"Claude called MCP tools but no MCP manager available: "
                     f"{[t.name for t in mcp_tool_uses]}"
@@ -1683,7 +1760,9 @@ class ClaudeProvider(AgentProvider):
                         logger.debug("Error in event_callback for agent_tool_start", exc_info=True)
 
                 try:
-                    result = await self._mcp_manager.call_tool(
+                    if mcp_tool_filter is not None and tool_use.name not in mcp_tool_filter:
+                        raise ValueError(f"MCP tool is not allowed for this agent: {tool_use.name}")
+                    result = await manager.call_tool(
                         tool_use.name, dict(tool_use.input) if hasattr(tool_use, "input") else {}
                     )
                     tool_results.append(

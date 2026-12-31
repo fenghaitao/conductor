@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from conductor.exceptions import ProviderError
 from conductor.providers.antigravity import AntigravityProvider
 from conductor.providers.base import AgentProvider
+from conductor.providers.capabilities import validate_mcp_support
 from conductor.providers.claude import ANTHROPIC_SDK_AVAILABLE, ClaudeProvider
 from conductor.providers.claude_agent_sdk import (
     CLAUDE_AGENT_SDK_AVAILABLE,
@@ -173,16 +174,7 @@ async def create_provider(
             # behavior (mcp tools the workflow expects suddenly missing)
             # or quietly violate user intent (temperature/max_tokens).
             # Refuse loudly until proper plumbing exists.
-            if mcp_servers:
-                raise ProviderError(
-                    "claude-agent-sdk does not support workflow MCP servers "
-                    f"(received {sorted(mcp_servers)!r}).",
-                    suggestion=(
-                        "Remove `runtime.mcp_servers` for this workflow, or "
-                        "use the `copilot` or `claude` provider for agents "
-                        "that need MCP tools."
-                    ),
-                )
+            validate_mcp_support(provider_type, ClaudeAgentSdkProvider.CAPABILITIES, mcp_servers)
             if temperature is not None:
                 raise ProviderError(
                     f"claude-agent-sdk does not support `temperature` (received {temperature!r}).",

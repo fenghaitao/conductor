@@ -42,7 +42,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is blocked outright when any remaining question is required with no
   default. See docs/workflow-syntax.md#questions.
 
+- Sub-workflow `runtime.mcp_servers` scoping and isolation: `type: workflow`
+  steps now resolve and apply the child workflow's `runtime.mcp_servers` for
+  the duration of that execution, merging on top of the parent scope so
+  same-named child servers override parent definitions while restoring the
+  parent scope when the child exits (including on setup errors or
+  cancellation). Concurrent `parallel` and `for_each` sub-workflows isolate
+  their effective MCP scopes via `ContextVar`. Claude reuses unchanged
+  ancestor `stdio` MCP sessions in their owning scope and closes child-owned
+  connections on exit; providers that do not support `mcp_servers` are
+  rejected before child execution starts. See docs/mcp-tools.md.
+
 ### Fixed
+
+- Per-agent and per-server tool allowlist enforcement across Claude and
+  Copilot: `MCPManager` filters discovered and invoked tools against each
+  server's `tools:` allowlist; `ClaudeProvider` honors `tools: []` (exposing
+  no MCP tools and rejecting disallowed tool calls at execution time); and
+  `CopilotProvider` maps `tools: []` to `available_tools: []` (disabling
+  built-in and MCP tools), passes explicit built-in tool names verbatim, and
+  translates allowed `<server>__<tool>` entries (unambiguously matched by full
+  server prefix and intersected with the server's `tools:` filter) to
+  `mcp:<server>-<tool>` alongside narrowed `mcp_servers` and
+  `disabled_mcp_servers`.
+- Copilot checkpoint session scoping and fingerprinting on `conductor resume`:
+  saved session IDs are keyed by full execution path (root agent, sub-workflow
+  step, and `for_each` item key + index) and paired with a SHA-256 fingerprint
+  of the non-secret MCP/tool catalog (`headers` and `env` secret values are
+  excluded so refreshed OAuth tokens and rotated env secrets still resume the
+  saved session with updated credentials). When MCP/tool scope changes — or
+  when resuming a checkpoint created before session fingerprinting was added —
+  Conductor logs a warning and starts a fresh session instead of reusing a
+  session with stale resident tools.
+- Fail-fast `parallel` and `for_each` groups now cancel sibling tasks once and
+  drain their async `finally` cleanup under `asyncio.shield` (ignoring repeat
+  cancellations while draining) before unwinding enclosing sub-workflow and MCP
+  scopes.
+- `type: script` steps inherit piped and typed `stdin` (`stdin=None`), keep
+  background processes started by a script step alive across subsequent
+  workflow steps until the workflow/engine run exits, and run in a detached
+  POSIX session under a lifeline-pipe custodian (so `/dev/tty` is not
+  available to script steps) to clean up the script process tree with bounded
+  pipe draining on step timeout, asyncio cancellation, and engine or
+  engine-process-group termination (`SIGHUP`, `SIGTERM`, and `SIGKILL`).
 
 - `human_gate` agents: the dict returned by `prompt_for` text-collection fields
   is no longer spread into the gate's output root, where it could silently

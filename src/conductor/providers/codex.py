@@ -496,6 +496,15 @@ class CodexProvider(AgentProvider):
         """
         return {**self._restored_thread_ids, **self._thread_ids}
 
+    def get_active_session_ids(self) -> dict[str, str]:
+        """Return only the thread ids recorded this run.
+
+        The registry keeps restored ids itself. Re-exporting them there would
+        claim other providers' agents, and conflict as soon as one of those
+        providers starts a fresh session on resume.
+        """
+        return dict(self._thread_ids)
+
     def set_resume_session_ids(self, session_ids: dict[str, str]) -> None:
         """Restore thread ids from a checkpoint, ignoring other providers' keys."""
         self._restored_thread_ids = dict(session_ids or {})

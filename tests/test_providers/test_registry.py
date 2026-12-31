@@ -17,6 +17,7 @@ from conductor.engine.workflow import WorkflowEngine
 from conductor.exceptions import CheckpointError, ProviderError
 from conductor.providers.antigravity import AntigravityProvider
 from conductor.providers.base import AgentOutput, AgentProvider
+from conductor.providers.codex import CodexProvider
 from conductor.providers.registry import ProviderRegistry
 
 
@@ -177,6 +178,21 @@ class TestCheckpointSessions:
         registry._providers["copilot"] = SessionProvider({"worker": "new"})
         assert registry.get_session_ids() == {"worker": "new", "pending": "saved"}
 
+    def test_codex_does_not_claim_other_provider_sessions(self) -> None:
+        """A fresh Copilot session on resume must not block the next checkpoint."""
+        codex = CodexProvider.__new__(CodexProvider)
+        codex._thread_ids = {}
+        codex._restored_thread_ids = {}
+        registry = ProviderRegistry(create_test_config())
+        registry._providers["codex"] = codex
+        registry.set_resume_session_ids({"worker": "old", "pending": "thread"})
+        registry._providers["copilot"] = SessionProvider({"worker": "new"})
+        assert registry.get_session_ids() == {"worker": "new", "pending": "thread"}
+
+        codex._thread_ids["worker"] = "other"
+        with pytest.raises(CheckpointError, match="Conflicting.*worker"):
+            registry.get_session_ids()
+
     @pytest.mark.parametrize("same_id", [False, True])
     def test_rejects_conflicting_agent_names(self, same_id: bool) -> None:
         registry = ProviderRegistry(create_test_config())
@@ -209,6 +225,32 @@ class TestCheckpointSessions:
         assert engine._last_checkpoint_path is None
         assert not list(tmp_path.rglob("*.json"))
         assert "Checkpoint not saved: Conflicting checkpoint session IDs" in caplog.text
+
+
+class TestSubWorkflowMcpSupport:
+    """A child's MCP servers must never be dropped silently."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["antigravity", "claude-agent-sdk", "codex"])
+    async def test_rejects_provider_without_mcp_support(self, name: str) -> None:
+        registry = ProviderRegistry(create_test_config())
+        agent = AgentDef(name="worker", prompt="test", provider=name)
+        with patch("conductor.providers.registry.create_provider") as create:
+            async with registry.mcp_scopes.override({"child": {"type": "stdio"}}):
+                with pytest.raises(ProviderError, match=f"{name} does not support.*child"):
+                    await registry.get_provider(agent)
+            create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_claude_subscription_receives_child_servers(self) -> None:
+        registry = ProviderRegistry(create_test_config(), mcp_servers={"parent": {}})
+        provider = MockProvider()
+        with patch("conductor.providers.registry.create_provider", return_value=provider):
+            async with registry.mcp_scopes.override({"child": {}}):
+                agent = AgentDef(name="worker", prompt="test", provider="claude-subscription")
+                assert await registry.get_provider(agent) is provider
+                assert provider.mcp_scopes.resolve({"parent": {}}) == {"parent": {}, "child": {}}
+        assert registry.get_mcp_servers() == {"parent": {}}
 
 
 class TestProviderResolution:

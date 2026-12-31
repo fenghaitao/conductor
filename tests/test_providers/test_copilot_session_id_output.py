@@ -226,7 +226,10 @@ class TestExecuteEndToEndCarriesSessionId:
         provider._client.resume_session = AsyncMock(return_value=session)
         provider._client.start = AsyncMock()
         provider._started = True
-        provider.set_resume_session_ids({"researcher": "sess-stale-hint"})
+        original = FakeSession(response_content=json.dumps({"val": "original"}))
+        original.session_id = "sess-stale-hint"
+        _deliver_idle_after_send(original)
+        provider._client.create_session = AsyncMock(return_value=original)
 
         agent = _make_agent("researcher", output={"val": OutputField(type="string")})
 
@@ -235,6 +238,8 @@ class TestExecuteEndToEndCarriesSessionId:
             patch("conductor.cli.app.is_verbose", return_value=False),
             patch("conductor.cli.app.is_full", return_value=False),
         ):
+            await provider.execute(agent, {}, "start")
+            provider.set_resume_session_ids(provider.get_session_ids())
             output = await provider.execute(agent, {}, "continue")
 
         assert output.session_id == "sess-actually-resumed-006"

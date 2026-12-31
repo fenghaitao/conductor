@@ -15,7 +15,7 @@ no API keys required for ``validate``).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -297,6 +297,25 @@ def get_capabilities(provider_type: str) -> ProviderCapabilities:
     return capabilities
 
 
+def validate_mcp_support(
+    provider_name: str,
+    capabilities: ProviderCapabilities | None,
+    mcp_servers: dict[str, Any] | None,
+) -> None:
+    """Reject declared MCP servers if the effective provider cannot use them."""
+    if mcp_servers and capabilities is not None and not capabilities.mcp_tools:
+        from conductor.exceptions import ProviderError
+
+        raise ProviderError(
+            f"{provider_name} does not support workflow MCP servers "
+            f"(received {sorted(mcp_servers)!r}).",
+            suggestion=(
+                "Remove `runtime.mcp_servers` for this workflow, or "
+                "use the `copilot` or `claude` provider for agents that need MCP tools."
+            ),
+        )
+
+
 def known_provider_names() -> tuple[str, ...]:
     """Tuple of all provider names the resolver knows about.
 
@@ -315,4 +334,5 @@ __all__ = [
     "StructuredOutputMode",
     "get_capabilities",
     "known_provider_names",
+    "validate_mcp_support",
 ]
