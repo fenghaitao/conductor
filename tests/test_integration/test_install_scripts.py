@@ -160,8 +160,16 @@ def outside_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("ZDOTDIR", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
-    # uv checks these before SHELL when it decides which shell it runs in.
-    for name in ("NU_VERSION", "FISH_VERSION", "BASH_VERSION", "ZSH_VERSION", "KSH_VERSION"):
+    # uv checks these before SHELL when it decides which shell it runs in. GitHub's
+    # Linux runners set PSModulePath, which makes uv assume PowerShell.
+    for name in (
+        "NU_VERSION",
+        "FISH_VERSION",
+        "BASH_VERSION",
+        "ZSH_VERSION",
+        "KSH_VERSION",
+        "PSModulePath",
+    ):
         monkeypatch.delenv(name, raising=False)
     return home
 
