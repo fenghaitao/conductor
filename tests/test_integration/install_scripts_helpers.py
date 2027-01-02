@@ -3,7 +3,8 @@
 These are pytest fixtures and utilities that build versioned wheels of
 ``conductor-cli`` and drive ``install.ps1`` / ``install.sh`` against
 isolated ``UV_TOOL_DIR`` sandboxes so the user's real install is never
-touched.
+touched. On POSIX the home folder is isolated too: the script runs
+``uv tool update-shell``, which appends a PATH line to the shell startup files.
 
 Tests using these fixtures are gated behind ``-m install_scripts`` (see
 ``pyproject.toml``) and excluded from the default ``make test`` run.
@@ -119,6 +120,8 @@ class Sandbox:
     tool_dir: Path  # UV_TOOL_DIR
     bin_dir: Path  # UV_TOOL_BIN_DIR
     cache_dir: Path  # UV_CACHE_DIR (shared across tests in a session)
+    home: Path  # HOME on POSIX; uv edits the shell startup files in here
+    python_dir: Path  # UV_PYTHON_INSTALL_DIR (the user's real one)
 
     @property
     def conductor_exe(self) -> Path:
@@ -137,8 +140,17 @@ class Sandbox:
         e["UV_TOOL_DIR"] = str(self.tool_dir)
         e["UV_TOOL_BIN_DIR"] = str(self.bin_dir)
         e["UV_CACHE_DIR"] = str(self.cache_dir)
-        # Don't let uv touch the user's PATH registry from inside tests.
-        e["UV_NO_MODIFY_PATH"] = "1"
+        if not IS_WINDOWS:
+            # `uv tool update-shell` edits the startup files of the current
+            # shell and has no opt-out, so point every variable it uses to find
+            # them into the sandbox. Windows is left alone: uv updates the user
+            # PATH in the registry there, which no variable can redirect.
+            e["HOME"] = str(self.home)
+            e["ZDOTDIR"] = str(self.home)  # zsh
+            e["XDG_CONFIG_HOME"] = str(self.home / ".config")  # fish
+            # uv looks for its managed Pythons under HOME. Keep using the real
+            # ones so that the tests don't download an interpreter.
+            e["UV_PYTHON_INSTALL_DIR"] = str(self.python_dir)
         if extra:
             e.update({k: str(v) for k, v in extra.items()})
         return e
@@ -187,12 +199,6 @@ def run_install_script(
     ``--auto-stop`` mode unless overridden so any conductor process the test
     leaves behind gets reaped automatically.
     """
-    extra_env = dict(extra_env or {})
-    # Optional belt-and-braces: tests can opt-out of `uv tool update-shell`
-    # to avoid touching the user's profile. The script itself respects
-    # UV_NO_MODIFY_PATH=1 set in Sandbox.env(), but we also support a hook.
-    extra_env.setdefault("CONDUCTOR_INSTALL_SKIP_PATH_UPDATE", "1")
-
     if IS_WINDOWS:
         cmd = [
             "powershell.exe",
@@ -260,6 +266,13 @@ def shared_uv_cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path_factory.mktemp("uv-cache")
 
 
+@pytest.fixture(scope="session")
+def uv_python_dir() -> Path:
+    """Where uv keeps its managed Pythons, resolved with the real home folder."""
+    proc = subprocess.run(["uv", "python", "dir"], capture_output=True, text=True, check=True)
+    return Path(proc.stdout.strip())
+
+
 @dataclass
 class WheelPair:
     old: Path  # version 0.0.1
@@ -277,10 +290,18 @@ def wheels(tmp_path_factory: pytest.TempPathFactory) -> WheelPair:
 
 
 @pytest.fixture()
-def sandbox(tmp_path: Path, shared_uv_cache: Path) -> Sandbox:
+def sandbox(tmp_path: Path, shared_uv_cache: Path, uv_python_dir: Path) -> Sandbox:
     """A per-test isolated uv tool sandbox."""
     tool_dir = tmp_path / "uv-tools"
     bin_dir = tmp_path / "uv-bin"
-    tool_dir.mkdir()
-    bin_dir.mkdir()
-    return Sandbox(root=tmp_path, tool_dir=tool_dir, bin_dir=bin_dir, cache_dir=shared_uv_cache)
+    home = tmp_path / "home"
+    for directory in (tool_dir, bin_dir, home):
+        directory.mkdir()
+    return Sandbox(
+        root=tmp_path,
+        tool_dir=tool_dir,
+        bin_dir=bin_dir,
+        cache_dir=shared_uv_cache,
+        home=home,
+        python_dir=uv_python_dir,
+    )

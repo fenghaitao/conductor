@@ -146,6 +146,35 @@ def _run_pwsh(script: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+@pytest.fixture()
+def outside_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A stand-in for the home folder of the person who runs the tests.
+
+    The test process's own environment points at it, so a sandbox that stops
+    isolating the home folder changes these files and never the real ones.
+    """
+    home = tmp_path / "outside-home"
+    (home / ".config" / "fish").mkdir(parents=True)
+    for name in (".bashrc", ".profile", ".zshenv", ".config/fish/config.fish"):
+        (home / name).write_text("# untouched\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ZDOTDIR", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    # uv checks these before SHELL when it decides which shell it runs in.
+    for name in ("NU_VERSION", "FISH_VERSION", "BASH_VERSION", "ZSH_VERSION", "KSH_VERSION"):
+        monkeypatch.delenv(name, raising=False)
+    return home
+
+
+def _read_tree(root: Path) -> dict[str, str]:
+    """Map every file below ``root`` to its content."""
+    return {
+        str(path.relative_to(root)): path.read_text(encoding="utf-8")
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -191,6 +220,44 @@ def test_upgrade_clears_stale_old_files(sandbox: Sandbox, wheels: WheelPair) -> 
     assert get_installed_version(sandbox) == "0.0.2"
     # Stale file should be gone after install
     assert not stale.exists(), f"stale .old file survived install:\n{result.combined}"
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="uv edits the registry on Windows, not startup files")
+def test_install_leaves_outside_startup_files_alone(
+    wheels: WheelPair, sandbox: Sandbox, outside_home: Path
+) -> None:
+    """``install.sh`` must only edit the startup files inside the sandbox."""
+    before = _read_tree(outside_home)
+
+    result = run_install_script(sandbox, source=wheels.new, extra_env={"SHELL": "/bin/bash"})
+
+    _assert_install_ok(result, "0.0.2")
+    assert _read_tree(outside_home) == before
+    # Without this, the test would also pass if uv had edited nothing at all.
+    assert str(sandbox.bin_dir) in (sandbox.home / ".bashrc").read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="uv edits the registry on Windows, not startup files")
+@pytest.mark.parametrize(
+    ("shell", "startup_file"),
+    [("bash", ".bashrc"), ("zsh", ".zshenv"), ("fish", ".config/fish/config.fish")],
+)
+def test_update_shell_stays_in_sandbox(
+    sandbox: Sandbox, outside_home: Path, shell: str, startup_file: str
+) -> None:
+    """Each shell finds its startup files differently; all must stay in the sandbox."""
+    before = _read_tree(outside_home)
+
+    subprocess.run(
+        ["uv", "tool", "update-shell"],
+        env=sandbox.env({"SHELL": f"/bin/{shell}"}),
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+
+    assert _read_tree(outside_home) == before
+    assert str(sandbox.bin_dir) in (sandbox.home / startup_file).read_text(encoding="utf-8")
 
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="install.ps1 rename-fallback is Windows-specific")
